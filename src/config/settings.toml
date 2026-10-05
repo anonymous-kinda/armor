@@ -1,0 +1,145 @@
+# ARMOR-III Settings (TOML)
+# Replaces QM4Conf.xml and QM4Auth.xml
+
+[system]
+# Baseline log level for scheduled runs (DEBUG, INFO, WARNING, ERROR, CRITICAL).
+# The --debug CLI flag always forces DEBUG for that single run, overriding this.
+log_level = "INFO"
+
+# Fixed hour offset from UTC used only to render the human-readable
+# execution report's Timestamp line (ExecutionReport.generate_summary()).
+# Does not affect logs, audit records, snapshots, or any eligibility
+# calculation - those stay UTC. Whole hours only (e.g. -10 for Hawaii).
+display_utc_offset_hours = 0
+
+[paths]
+# Destination directory for the SQUIRE scan-targeting export - one
+# <REGION>_SQUIRE_Data.json per region, rewritten at the end of every run.
+# SQUIRE reads that file to choose which hosts and plugins to re-scan, so this
+# normally points at SQUIRE's own input/ directory rather than anywhere under
+# this install. Only the directory is configurable: the filename is fixed by
+# SQUIRE, which looks for exactly "<REGION>_SQUIRE_Data.json" and quietly scans
+# nothing if it is named anything else.
+#
+# Relative values resolve against the ARMOR-III install root. Absolute values,
+# drive letters and UNC paths are used as-is. Leave empty for <root>/data/squire.
+#
+# WRITE WINDOWS PATHS AS A TOML LITERAL STRING (single quotes) so the
+# backslashes need no doubling - e.g. '\\fileserver\squire\input'. Keep it
+# on one line with no '#' in the value: ARMOR-III_Config_GUI.ps1 reads this file
+# with a regex, not a real parser, and does not track ' as a string delimiter.
+squire_export_dir = 'data/squire'
+
+[quarantine]
+max_systems_per_plugin = 300
+min_system_age = 3
+circuit_breaker_threshold = 50
+infinite_days = 9999
+
+# Hostnames matching this regex are treated as virtual machines: their Tenable
+# UUID is replaced with a synthetic key derived from the DNS name, and
+# AssetRecord.is_virtual is set. Cloned VMs all report the SAME master-image
+# UUID, so without this every clone collapses into one asset record.
+# Case-insensitive, searched (not anchored) against the full dns_name.
+# Default matches "vw"/"vd" followed by digits anywhere in the name
+# (shafvw01234.corp.local), or a dot-bounded "vw"/"vd" label (host.vw.corp).
+#
+# WRITE IT AS A TOML LITERAL STRING (single quotes) so regex backslashes do not
+# need doubling, and keep it on ONE line with no '#' character in the pattern -
+# ARMOR-III_Config_GUI.ps1 reads this file with a regex, not a real parser.
+# An uncompilable pattern fails the run at config load rather than silently
+# disabling virtual-host detection.
+#
+# Tuning note: the default is unanchored, so a host like "srvd01" matches on
+# the "vd0" substring and has its real UUID overwritten. Group the export by
+# tenable_reported_uuid to find these - a real clone shares that UUID with
+# sibling VMs, a false positive is the only host reporting it.
+virtual_host_pattern = '\.(vw|vd)\.|(vw|vd)\d'
+
+[quarantine.severity_thresholds]
+# Format: { min = int, max = int, quarantine_days = int, poam = int }
+# min: Days before appearing in reports (e.g. 7)
+# max: Max days allowed before Pre-Quarantine (e.g. 14)
+# quarantine_days: Days until Quarantine (e.g. 15)
+# poam: POAM deadline (e.g. 28)
+# Logic:
+#   < min: Invisible / Compliant
+#   min <= age < quarantine_days: Pre-Quarantine (if > max? or just logic)
+#   User Logic: 
+#     0-7: Neither
+#     7-15: Pre-Quarantine (Strictly speaking: >=7 and <15)
+#     >=15: Quarantine
+Critical = { min = 7, max = 14, quarantine_days = 15, poam = 9999 }
+High     = { min = 23, max = 30, quarantine_days = 31, poam = 9999 }
+Medium   = { min = 173, max = 180, quarantine_days = 181, poam = 9999 }
+Low      = { min = 173, max = 180, quarantine_days = 181, poam = 9999 }
+
+[ad]
+vip_extension_attribute = "extensionAttribute7"
+
+[quarantine.exemptions]
+ous = ["PROTECTED", "RESTRICTED"]
+plugins_never_q = []
+# Plugin IDs fully exempt from the X1 mass-action safety cap (max_systems_per_plugin) -
+# see CLAUDE.md's Exemption & eligibility precedence / X1 section.
+max_sys_q_overrides = []
+vip_types = []
+vip_groups = []
+
+# Authorization Configuration (from QM4Auth)
+[authorization.EUR]
+approve_pending = false
+
+
+[authorization.CON]
+approve_pending = false
+
+
+[authorization.PAC]
+approve_pending = false
+
+
+[authorization.ENT]
+approve_pending = false
+
+
+[regions.EUR]
+tenable_url = "https://tenable-eur.example.com"
+repository_id = "1"
+
+[regions.CON]
+tenable_url = "https://tenable-con.example.com"
+repository_id = "2"
+
+[regions.PAC]
+tenable_url = "https://tenable-pac.example.com"
+repository_id = "3"
+
+[regions.ENT]
+tenable_url = "https://tenable-ent.example.com"
+repository_id = "4"
+
+# Region Configuration (Security Groups)
+[regions.EUR.security_groups]
+workstation = "EUR_Quarantined_WS_Systems"
+server = "EUR_Quarantined_SVR_Systems"
+pre_q_workstation = "EUR_PreQ_WS_Systems"
+pre_q_server = "EUR_PreQ_SVR_Systems"
+
+[regions.CON.security_groups]
+workstation = "CON_Quarantined_WS_Systems"
+server = "CON_Quarantined_SVR_Systems"
+pre_q_workstation = "CON_PreQ_WS_Systems"
+pre_q_server = "CON_PreQ_SVR_Systems"
+
+[regions.PAC.security_groups]
+workstation = "PAC_Quarantined_WS_Systems"
+server = "PAC_Quarantined_SVR_Systems"
+pre_q_workstation = "PAC_PreQ_WS_Systems"
+pre_q_server = "PAC_PreQ_SVR_Systems"
+
+[regions.ENT.security_groups]
+workstation = "ENT_Quarantined_WS_Systems"
+server = "ENT_Quarantined_SVR_Systems"
+pre_q_workstation = "ENT_PreQ_WS_Systems"
+pre_q_server = "ENT_PreQ_SVR_Systems"

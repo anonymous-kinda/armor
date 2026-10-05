@@ -1,0 +1,48 @@
+[project]
+name = "armor-iii"
+version = "2.0.0"
+description = "Automated Risk Management and Operational Response III"
+authors = [
+    {name = "User", email = "user@example.com"},
+]
+requires-python = ">=3.11"
+dependencies = [
+    "pyTenable>=1.4.0",
+    "python-dotenv>=1.0.0",
+    "cryptography>=41.0.0",
+    "pywin32>=306; sys_platform == 'win32'",
+    "pydantic>=2.5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-cov>=4.1.0",
+    "black>=23.9.0",
+    "mypy>=1.6.0",
+    "types-requests",
+]
+# Only for building the leadership deck from docs/workflow_exec.md
+# (tools/build_exec_deck.py). Deliberately NOT a dev or runtime dependency:
+# the pipeline never imports it, and a security-controlled host should not have
+# to approve a package in order to run a quarantine.
+docs = [
+    "python-pptx>=0.6.23",
+]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+minversion = "6.0"
+addopts = "-ra -q -m 'not live_ad'"
+testpaths = [
+    "tests",
+]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+markers = [
+    "live_ad: marks tests as requiring live AD connection (skipped by default)",
+]

@@ -1,0 +1,157 @@
+import re
+
+import pytest
+
+from src.config.provider import (
+    ConfigProvider,
+    SystemConfig,
+    QuarantineConfig,
+    DEFAULT_VIRTUAL_HOST_PATTERN,
+)
+
+def test_config_defaults():
+    """Test that ConfigProvider initializes with correct defaults"""
+    provider = ConfigProvider()
+    
+    assert isinstance(provider.system, SystemConfig)
+    assert isinstance(provider.quarantine, QuarantineConfig)
+    
+    # Check specific defaults
+    assert provider.system.log_level == "INFO"
+    assert provider.system.display_utc_offset_hours == 0
+    assert provider.quarantine.max_systems_per_plugin == 300
+    assert provider.quarantine.min_system_age == 3
+
+def test_config_lists_empty_by_default():
+    """Test that list getters return empty lists by default"""
+    provider = ConfigProvider()
+    
+    assert provider.get_plugin_exemptions() == []
+    assert provider.get_vip_groups() == []
+    assert provider.get_approved_vip_types() == []
+
+
+# ---------------------------------------------------------------------------
+# [quarantine].virtual_host_pattern
+#
+# Moved out of AssetInventory so the hostname convention that identifies
+# virtual machines can be retuned without a code change. The default is
+# unanchored and can false-positive (e.g. "srvd01" matches on "vd0"), which is
+# precisely why it needed to become configurable.
+# ---------------------------------------------------------------------------
+
+def test_virtual_host_pattern_loaded_and_compiled():
+    provider = ConfigProvider()
+    pattern = provider.get_virtual_host_pattern()
+
+    # The shipped settings.toml value must stay behaviourally identical to the
+    # constant it replaced - this refactor changed configuration, not matching.
+    assert provider.quarantine.virtual_host_pattern == DEFAULT_VIRTUAL_HOST_PATTERN
+    assert pattern.search("shafvw01234.corp.local")
+    assert pattern.search("host.vw.corp")
+    assert pattern.search("SHAFVW01234.CORP.LOCAL")  # case-insensitive
+    assert not pattern.search("servward01.corp.local")
+
+
+def test_invalid_virtual_host_pattern_raises(tmp_path):
+    """An uncompilable pattern must fail the run at load, not silently disable
+    virtual-host detection - that failure mode is invisible: every cloned VM
+    would simply re-collapse onto its shared master-image UUID, which looks
+    exactly like a legitimately smaller inventory."""
+    settings = tmp_path / "settings.toml"
+    settings.write_text("[quarantine]\nvirtual_host_pattern = '(unclosed'\n")
+
+    with pytest.raises(re.error):
+        ConfigProvider(config_path=settings, base_path=tmp_path)
+
+
+def test_virtual_host_pattern_falls_back_when_absent(tmp_path):
+    settings = tmp_path / "settings.toml"
+    settings.write_text("[quarantine]\nmax_systems_per_plugin = 10\n")
+
+    provider = ConfigProvider(config_path=settings, base_path=tmp_path)
+
+    assert provider.quarantine.virtual_host_pattern == DEFAULT_VIRTUAL_HOST_PATTERN
+    assert provider.get_virtual_host_pattern().search("shafvw01234.corp.local")
+
+
+def test_virtual_host_pattern_usable_when_settings_file_missing(tmp_path):
+    """load() returns early when settings.toml is absent, so the compiled
+    pattern has to be established in __init__ rather than left None."""
+    provider = ConfigProvider(config_path=tmp_path / "nope.toml", base_path=tmp_path)
+
+    assert provider.get_virtual_host_pattern().search("shafvw01234.corp.local")
+
+
+# ---------------------------------------------------------------------------
+# [paths].squire_export_dir -> get_squire_export_path. The directory is ours to
+# configure; the filename belongs to the consumer (see core/squire_export.py).
+# ---------------------------------------------------------------------------
+
+def test_squire_filename_matches_what_squire_looks_for(tmp_path):
+    """SQUIRE builds this name itself as f"{region}_SQUIRE_Data.json" and never
+    globs - a file under any other name is not found, and it logs a miss and
+    scans nothing rather than failing, so this cannot be caught downstream."""
+    settings = tmp_path / "settings.toml"
+    settings.write_text("[paths]\nsquire_export_dir = 'out'\n")
+
+    provider = ConfigProvider(config_path=settings, base_path=tmp_path)
+
+    assert provider.get_squire_export_path("CON").name == "CON_SQUIRE_Data.json"
+    assert provider.get_squire_export_path("EUR").name == "EUR_SQUIRE_Data.json"
+
+
+def test_squire_relative_dir_resolves_against_install_root(tmp_path):
+    settings = tmp_path / "settings.toml"
+    settings.write_text("[paths]\nsquire_export_dir = 'squire/input'\n")
+
+    provider = ConfigProvider(config_path=settings, base_path=tmp_path)
+
+    assert provider.get_squire_export_path("CON") == tmp_path / "squire" / "input" / "CON_SQUIRE_Data.json"
+
+
+def test_squire_dir_falls_back_to_data_when_unset(tmp_path):
+    settings = tmp_path / "settings.toml"
+    settings.write_text("[quarantine]\nmax_systems_per_plugin = 10\n")
+
+    provider = ConfigProvider(config_path=settings, base_path=tmp_path)
+
+    assert provider.get_squire_export_path("CON") == tmp_path / "data" / "squire" / "CON_SQUIRE_Data.json"
+
+
+def test_squire_dir_is_not_created_at_construction(tmp_path):
+    """data/ and logs/ are mkdir'd in __init__; this one must not be. It
+    normally points at a remote share, and every ConfigProvider construction -
+    including the credential CLI and the offline utils/ tooling - would then
+    have to reach it."""
+    settings = tmp_path / "settings.toml"
+    settings.write_text("[paths]\nsquire_export_dir = 'share'\n")
+
+    ConfigProvider(config_path=settings, base_path=tmp_path)
+
+    assert not (tmp_path / "share").exists()
+
+
+@pytest.mark.parametrize(
+    "configured, expected_parent",
+    [
+        (r"'\\fileserver\squire\input'", r"\\fileserver\squire\input"),
+        (r"'D:\squire\input'", r"D:\squire\input"),
+    ],
+)
+def test_squire_windows_destinations_are_never_joined_to_base_path(
+    tmp_path, configured, expected_parent
+):
+    """Path.is_absolute() answers for the platform running the code. This
+    system is Windows-only in production but tested on Linux, where a UNC or
+    drive-letter path reads as RELATIVE and would be silently appended to the
+    install root - so the destination would mean two different things in a test
+    and in production."""
+    settings = tmp_path / "settings.toml"
+    settings.write_text(f"[paths]\nsquire_export_dir = {configured}\n")
+
+    provider = ConfigProvider(config_path=settings, base_path=tmp_path)
+    path = provider.get_squire_export_path("CON")
+
+    assert str(path.parent) == expected_parent
+    assert tmp_path.as_posix() not in path.as_posix()

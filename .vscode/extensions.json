@@ -1,0 +1,8 @@
+{
+  // README.md, docs/workflow.md and docs/workflow_exec.md contain Mermaid
+  // diagrams. VS Code's built-in Markdown preview does not render them
+  // without this. (GitHub renders them natively; this is for local editing.)
+  "recommendations": [
+    "bierner.markdown-mermaid"
+  ]
+}

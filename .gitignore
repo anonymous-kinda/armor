@@ -1,0 +1,39 @@
+# --- Python -----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+*.venv
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# --- Secrets ----------------------------------------------------------------
+.env
+enc/
+
+# --- Runtime output ---------------------------------------------------------
+# Regenerated every run. The state file is the only thing read back in, and it
+# is per-environment, so none of this belongs in version control.
+logs/
+data/*.json
+data/*.jsonl
+dist/
+
+# --- Local scratch ----------------------------------------------------------
+# Mock Tenable payloads, captured runs and experiments. Kept on disk on purpose;
+# just not in the repository. Root-scoped so tests/fixtures/*.json stays tracked.
+/*.json
+lab/
+repro_logs_v2/
+quarantine-methodology.md
+
+# --- Superseded working notes -----------------------------------------------
+# Point-in-time documents kept locally for history. The current, maintained
+# documentation set is README.md, docs/ and CLAUDE.md.
+/progress_report_*.md
+/armor-refactor.md
+/fix current bug.md
+/generate_test_logs.py
+/test_toml.ps1
+/run_armor.ps1

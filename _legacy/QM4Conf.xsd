@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<xs:schema attributeFormDefault="unqualified" elementFormDefault="qualified" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="QM4Conf" type="QM4ConfType"/>
+
+  <xs:complexType name="QM4ConfType">
+    <xs:sequence>
+      <xs:element name="Storage" type="StorageType" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="Quarantine" type="QuarantineType" minOccurs="1" maxOccurs="1"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="StorageType">
+    <xs:sequence>
+      <xs:element name="Paths" type="PathType" minOccurs="1" maxOccurs="unbounded"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="PathType">
+    <xs:simpleContent>
+      <xs:extension base="xs:string">
+        <xs:attribute name="Name" type="xs:string" use="required"/>
+      </xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+
+  <xs:complexType name="QuarantineType">
+    <xs:sequence>
+      <xs:element name="QReportSchedule" type="QReportScheduleType" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="PluginIDs" type="PluginIDsType" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="MaxSysQPerPluginID" type="xs:int" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="MaxSysQPluginIDOverrides" type="xs:string" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="OUsToExclude" type="xs:string" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="MaxPatchAge" type="xs:int" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="MinSystemAge" type="xs:int" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="VIPTypes" type="xs:string" minOccurs="0" maxOccurs="unbounded"/>
+      <xs:element name="VIPGroups" type="xs:string" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="Severity" type="SeverityType" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="SecurityGroups" type="SecurityGroupsType" minOccurs="1" maxOccurs="1"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="QReportScheduleType">
+    <xs:sequence>
+      <xs:element name="EUR" type="RegionScheduleType" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="CON" type="RegionScheduleType" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="PAC" type="RegionScheduleType" minOccurs="1" maxOccurs="1"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="RegionScheduleType">
+    <xs:sequence>
+      <xs:element name="Day" type="xs:string" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="Hour" type="xs:int" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="TimeZoneOffset" type="xs:int" minOccurs="1" maxOccurs="1"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="PluginIDsType">
+    <xs:sequence>
+      <xs:element name="NeverQ" type="xs:string" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="AlwaysQ" type="xs:string" minOccurs="1" maxOccurs="1"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="SeverityType">
+    <xs:sequence>
+      <xs:element name="Levels" type="SeverityLevelType" minOccurs="1" maxOccurs="unbounded"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="SeverityLevelType">
+    <xs:attribute name="Name" type="xs:string" use="required"/>
+    <xs:attribute name="PreMin" type="xs:int" use="required"/>
+    <xs:attribute name="PreMax" type="xs:int" use="required"/>
+    <xs:attribute name="Poam" type="xs:int" use="required"/>
+    <xs:attribute name="Quarantine" type="xs:int" use="required"/>
+  </xs:complexType>
+
+  <xs:complexType name="SecurityGroupsType">
+    <xs:sequence>
+      <xs:element name="EUR" type="RegionGroupsType" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="CON" type="RegionGroupsType" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="PAC" type="RegionGroupsType" minOccurs="1" maxOccurs="1"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="RegionGroupsType">
+    <xs:sequence>
+      <xs:element name="WorkstationGroup" type="xs:string" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="ServerGroup" type="xs:string" minOccurs="1" maxOccurs="1"/>
+      <xs:element name="PreQWorkstationGroup" type="xs:string" minOccurs="1" maxOccurs="1"/>   <!-- Added for Pre-Quarantine -->
+      <xs:element name="PreQServerGroup" type="xs:string" minOccurs="1" maxOccurs="1"/>        <!-- Added for Pre-Quarantine -->
+    </xs:sequence>
+  </xs:complexType>
+</xs:schema>

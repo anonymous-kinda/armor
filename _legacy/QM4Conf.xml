@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    File: Conf.xml
+    Description: Configuration file for ARMOR III Quarantine Management System
+
+    Regional Report Schedule Configuration
+    Each region operates independently with its own:
+    - Schedule configuration
+    - Report generation
+    - Authorization process
+    - Data files
+
+    TimeZoneOffset represents hours from script execution timezone to target region.
+    Examples if script runs in EST
+
+    To run script in different timezone:
+    1. Determine new script execution timezone
+    2. Recalculate offsets from that timezone to each target region
+    3. Update TimeZoneOffset values accordingly
+
+    Alternative: Set all TimeZoneOffset=0 to use script's local time
+    as reference for all regions. Document schedule times accordingly.
+-->
+<QM4Conf>
+  <!-- Storage Path Configuration: Defines paths for various system operations -->
+  <Storage>
+    <!-- Enterprise share path for reports and data exchange -->
+    <Paths Name="ENT_SHARE_PATH"></Paths>
+    <!-- Add more paths as needed -->
+  </Storage>
+  <!-- Quarantine Configuration: Defines the logic and criteria for system quarantine -->
+  <Quarantine>
+    <!-- Report Generation Schedule -->
+    <QReportSchedule>
+      <!-- European Region Schedule -->
+      <EUR>
+        <Day>Monday</Day>
+        <Hour>0</Hour>
+        <TimeZoneOffset>0</TimeZoneOffset>
+      </EUR>
+      <!-- Continental US Region Schedule -->
+      <CON>
+        <Day>Monday</Day>
+        <Hour>0</Hour>
+        <TimeZoneOffset>0</TimeZoneOffset>
+      </CON>
+      <!-- Pacific Region Schedule -->
+      <PAC>
+        <Day>Monday</Day>
+        <Hour>0</Hour>
+        <TimeZoneOffset>0</TimeZoneOffset>
+      </PAC>
+    </QReportSchedule>
+    <!-- Plugin ID lists for special handling -->
+    <PluginIDs>
+      <!-- List of Plugin IDs that will never cause a system to be quarantined -->
+      <NeverQ></NeverQ>
+      <!-- List of Plugin IDs that will always cause a system to be quarantined -->
+      <AlwaysQ></AlwaysQ>
+    </PluginIDs>
+    <!-- Maximum number of systems that can be quarantined based on a single plugin -->
+    <MaxSysQPerPluginID>300</MaxSysQPerPluginID>
+    <!-- List of Plugin IDs that override the MaxSysQPerPluginID setting -->
+    <MaxSysQPluginIDOverrides></MaxSysQPluginIDOverrides>
+    <!-- Comma separated list of OUs to exclude from eligibility -->
+    <OUsToExclude>PROTECTED, RESTRICTED</OUsToExclude>
+    <!-- Maximum age (in days) of patches for which a system can be quarantined -->
+    <MaxPatchAge>9999</MaxPatchAge>
+    <!-- Minimum age (in days) of a system before it can be considered for quarantine -->
+    <MinSystemAge>3</MinSystemAge>
+    <!-- List of VIP by types and groups that are exempt from quarantine -->
+    <VIPTypes></VIPTypes>
+    <VIPGroups></VIPGroups>
+    <!-- Criteria for quarantine based on vulnerability severity -->
+    <Severity>
+      <!-- Each Severity element defines thresholds for a specific severity level -->
+      <!-- PreMin/PreMax: Range of days for pre-quarantine status -->
+      <!-- Quarantine: Days after which a system should be quarantined -->
+      <!-- Poam: Days before a Plan of Action and Milestones should be written -->
+      <Levels Name="Critical" PreMin="" PreMax="" Quarantine="" Poam="" />
+      <Levels Name="High" PreMin="" PreMax="" Quarantine="" Poam="" />
+      <Levels Name="Medium" PreMin="" PreMax="" Quarantine="" Poam="" />
+      <Levels Name="Low" PreMin="" PreMax="" Quarantine="" Poam="" />
+    </Severity>
+    <!-- Regional security groups for quarantine policy application -->
+    <SecurityGroups>
+      <!-- European Region Groups -->
+      <EUR>
+        <WorkstationGroup></WorkstationGroup>
+        <ServerGroup></ServerGroup>
+        <!-- Pre-Quarantine -->
+        <PreQWorkstationGroup></PreQWorkstationGroup>
+        <PreQServerGroup></PreQServerGroup>
+      </EUR>
+      <!-- Continental US Region Groups -->
+      <CON>
+        <WorkstationGroup></WorkstationGroup>
+        <ServerGroup></ServerGroup>
+        <!-- Pre-Quarantine -->
+        <PreQWorkstationGroup></PreQWorkstationGroup>
+        <PreQServerGroup></PreQServerGroup>
+      </CON>
+      <!-- Pacific Region Groups -->
+      <PAC>
+        <WorkstationGroup></WorkstationGroup>
+        <ServerGroup></ServerGroup>
+        <!-- Pre-Quarantine -->
+        <PreQWorkstationGroup></PreQWorkstationGroup>
+        <PreQServerGroup></PreQServerGroup>
+      </PAC>
+    </SecurityGroups>
+  </Quarantine>
+</QM4Conf>

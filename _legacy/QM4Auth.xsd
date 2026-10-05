@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="Authorization">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="Regions">
+          <xs:complexType>
+            <xs:sequence>
+              <xs:element name="EUR" type="RegionType"/>
+              <xs:element name="CON" type="RegionType"/>
+              <xs:element name="PAC" type="RegionType"/>
+            </xs:sequence>
+          </xs:complexType>
+        </xs:element>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+  <xs:complexType name="RegionType">
+    <xs:sequence>
+      <xs:element name="ApprovedForQuarantine" type="xs:boolean"/>
+      <xs:element name="ForceReportGeneration" type="xs:string"/>
+    </xs:sequence>
+  </xs:complexType>
+</xs:schema>

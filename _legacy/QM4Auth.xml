@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Authorization>
+  <Regions>
+    <EUR>
+      <ApprovedForQuarantine></ApprovedForQuarantine>
+      <ForceReportGeneration></ForceReportGeneration>
+    </EUR>
+    <CON>
+      <ApprovedForQuarantine></ApprovedForQuarantine>
+      <ForceReportGeneration></ForceReportGeneration>
+    </CON>
+    <PAC>
+      <ApprovedForQuarantine></ApprovedForQuarantine>
+      <ForceReportGeneration></ForceReportGeneration>
+    </PAC>
+  </Regions>
+</Authorization>

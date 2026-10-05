@@ -1,0 +1,4 @@
+Hostname,PluginID,Justification,Expiration Date
+test-pc.example.com,100001,Test Exemption,2025-01-01
+host1,1001,Test short name,2030-01-01
+host2@example.com,"1002, 1003",Test email style and multi-plugin,01/01/2030
