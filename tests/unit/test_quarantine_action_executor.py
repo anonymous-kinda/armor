@@ -3,6 +3,13 @@ from unittest.mock import MagicMock, patch
 
 from src.core.quarantine_action_executor import QuarantineActionExecutor
 from src.models.asset_record import AssetRecord
+from src.models.group_membership import (
+    REMOVE_FAILURE_IDENTITY_MISMATCH,
+    REMOVE_FAILURE_NESTED_MEMBERSHIP,
+    REMOVE_FAILURE_VERIFICATION_FAILED,
+    RemoveOutcome,
+    RemoveResult,
+)
 from src.utils.run_status import get_run_status, CATEGORY_AD_ACTION
 
 
@@ -106,9 +113,13 @@ class TestDispositionNote(unittest.TestCase):
             disposition_note="tier change",
         )
 
-        self.audit.log_action.assert_called_once_with(
-            "released_failed", uuid="", dns_name="host1.corp", region="CON",
-            reason="Remove from Q_GRP Failed (AD operation unsuccessful)",
+        # Failure audits now carry diagnostic fields too; the note must still
+        # never leak into the failure reason itself.
+        self.audit.log_action.assert_called_once()
+        self.assertEqual(self.audit.log_action.call_args.args, ("released_failed",))
+        self.assertEqual(
+            self.audit.log_action.call_args.kwargs["reason"],
+            "Remove from Q_GRP Failed (AD operation unsuccessful)",
         )
 
 
@@ -232,3 +243,146 @@ class TestFailuresDegradeTheRun(unittest.TestCase):
         self.executor.execute(asset, "Q_GRP", "add", "quarantined", require_online=False)
 
         self.assertFalse(get_run_status().is_degraded)
+
+
+def _asset(name="host1", dns="host1.corp", dn="CN=host1,DC=corp"):
+    return AssetRecord(uuid="u1", dns_name=dns, ip_address="", netbios_name="",
+                       mac_address="", ad_distinguished_name=dn)
+
+
+class TestRemoveOutcomes(unittest.TestCase):
+    def setUp(self):
+        self.ad = MagicMock()
+        self.ad.get_group_dn.return_value = "CN=Q_GRP,DC=corp"
+        self.audit = MagicMock()
+        self.report = MagicMock()
+        self.executor = QuarantineActionExecutor(self.ad, self.audit, "CON")
+        get_run_status().reset()
+
+    def test_already_absent_is_success_with_distinct_audit_and_report(self):
+        self.ad.remove_from_group.return_value = RemoveResult(
+            RemoveOutcome.ALREADY_ABSENT, domain_controller="dc01.corp",
+            hresult="0x80072030", extended_error="no such object")
+
+        result = self.executor.execute(_asset(), "Q_GRP", "remove", "released",
+                                       report=self.report, require_online=False)
+
+        self.assertTrue(result)
+        self.assertFalse(get_run_status().is_degraded)
+        self.audit.log_action.assert_called_once_with(
+            "released", uuid="u1", dns_name="host1.corp", region="CON",
+            reason="Remove from Q_GRP Already Absent (verified on dc01.corp)",
+            outcome="already_absent", computer_dn="CN=host1,DC=corp",
+            group_dn="CN=Q_GRP,DC=corp", group_name="Q_GRP",
+            hresult="0x80072030", extended_error="no such object",
+            domain_controller="dc01.corp",
+        )
+        self.report.record_action.assert_called_once_with(
+            "host1.corp", "REMOVE", "Q_GRP", "Already Absent", already_absent=True)
+
+    def test_already_absent_serverless_bind_and_disposition_note(self):
+        self.ad.remove_from_group.return_value = RemoveResult(RemoveOutcome.ALREADY_ABSENT)
+
+        self.executor.execute(_asset(), "Q_GRP", "remove", "released", require_online=False,
+                              disposition_note="tier change")
+
+        self.assertEqual(
+            self.audit.log_action.call_args.kwargs["reason"],
+            "Remove from Q_GRP Already Absent (verified on serverless bind) (tier change)")
+
+    def test_removed_result_success_audit_and_report_unchanged(self):
+        self.ad.remove_from_group.return_value = RemoveResult(
+            RemoveOutcome.REMOVED, domain_controller="dc01.corp")
+
+        result = self.executor.execute(_asset(), "Q_GRP", "remove", "released",
+                                       report=self.report, require_online=False)
+
+        self.assertTrue(result)
+        self.audit.log_action.assert_called_once_with(
+            "released", uuid="u1", dns_name="host1.corp", region="CON",
+            reason="Remove from Q_GRP Executed")
+        self.report.record_action.assert_called_once_with(
+            "host1.corp", "REMOVE", "Q_GRP", "Executed")
+
+    def test_remove_failure_audit_carries_diagnostics(self):
+        self.ad.remove_from_group.return_value = RemoveResult(
+            RemoveOutcome.FAILED, domain_controller="dc01.corp", hresult="0x1",
+            extended_error="boom", failure_reason=REMOVE_FAILURE_IDENTITY_MISMATCH,
+            member_dns=("CN=other,DC=corp",))
+
+        result = self.executor.execute(_asset(), "Q_GRP", "remove", "released",
+                                       report=self.report, require_online=False)
+
+        self.assertFalse(result)
+        self.audit.log_action.assert_called_once_with(
+            "released_failed", uuid="u1", dns_name="host1.corp", region="CON",
+            reason="Remove from Q_GRP Failed (AD operation unsuccessful)",
+            group_name="Q_GRP", computer_dn="CN=host1,DC=corp", group_dn="CN=Q_GRP,DC=corp",
+            hresult="0x1", extended_error="boom", domain_controller="dc01.corp",
+            failure_reason=REMOVE_FAILURE_IDENTITY_MISMATCH, member_dns=["CN=other,DC=corp"],
+        )
+        self.report.record_action.assert_called_once_with(
+            "host1.corp", "FAILED", "Q_GRP", "Identity Mismatch")
+        self.assertEqual(get_run_status().counts(), {CATEGORY_AD_ACTION: 1})
+
+    def test_failure_reason_selects_report_reason(self):
+        cases = {
+            REMOVE_FAILURE_NESTED_MEMBERSHIP: "Nested Membership",
+            REMOVE_FAILURE_VERIFICATION_FAILED: "Verification Failed",
+            "ad_error": "AD Operation Unsuccessful",
+            "still_member": "AD Operation Unsuccessful",
+        }
+        for failure_reason, expected in cases.items():
+            with self.subTest(failure_reason=failure_reason):
+                report = MagicMock()
+                self.ad.remove_from_group.return_value = RemoveResult(
+                    RemoveOutcome.FAILED, failure_reason=failure_reason)
+
+                self.executor.execute(_asset(), "Q_GRP", "remove", "released",
+                                      report=report, require_online=False)
+
+                report.record_action.assert_called_once_with(
+                    "host1.corp", "FAILED", "Q_GRP", expected)
+
+    def test_add_failure_audit_carries_dns_and_group_name(self):
+        self.ad.add_to_group.return_value = False
+
+        self.executor.execute(_asset(), "Q_GRP", "add", "quarantined", require_online=False)
+
+        self.audit.log_action.assert_called_once_with(
+            "quarantined_failed", uuid="u1", dns_name="host1.corp", region="CON",
+            reason="Add to Q_GRP Failed (AD operation unsuccessful)",
+            group_name="Q_GRP", computer_dn="CN=host1,DC=corp", group_dn="CN=Q_GRP,DC=corp",
+        )
+
+    def test_group_dn_and_missing_dn_failure_audits_carry_group_name(self):
+        self.ad.get_group_dn.return_value = None
+        self.executor.execute(_asset(), "Q_GRP", "add", "quarantined", require_online=False)
+        self.assertEqual(self.audit.log_action.call_args.kwargs["group_name"], "Q_GRP")
+
+        self.audit.reset_mock()
+        self.ad.get_group_dn.return_value = "CN=Q_GRP,DC=corp"
+        self.executor.execute(_asset(dn=""), "Q_GRP", "add", "quarantined", require_online=False)
+        self.assertEqual(self.audit.log_action.call_args.kwargs["group_name"], "Q_GRP")
+
+    def test_legacy_bool_directory_results_still_work(self):
+        self.ad.remove_from_group.return_value = True
+        ok = self.executor.execute(_asset(), "Q_GRP", "remove", "released", require_online=False)
+        self.assertTrue(ok)
+        self.assertFalse(get_run_status().is_degraded)
+
+        self.ad.remove_from_group.return_value = False
+        bad = self.executor.execute(_asset(), "Q_GRP", "remove", "released", require_online=False)
+        self.assertFalse(bad)
+        self.assertEqual(get_run_status().counts(), {CATEGORY_AD_ACTION: 1})
+
+    def test_plain_success_audit_unchanged(self):
+        self.ad.add_to_group.return_value = True
+
+        self.executor.execute(_asset(), "Q_GRP", "add", "quarantined", require_online=False)
+
+        self.audit.log_action.assert_called_once_with(
+            "quarantined", uuid="u1", dns_name="host1.corp", region="CON",
+            reason="Add to Q_GRP Executed")
+
+

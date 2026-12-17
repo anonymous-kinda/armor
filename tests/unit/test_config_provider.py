@@ -155,3 +155,84 @@ def test_squire_windows_destinations_are_never_joined_to_base_path(
 
     assert str(path.parent) == expected_parent
     assert tmp_path.as_posix() not in path.as_posix()
+
+
+# ---------------------------------------------------------------------------
+# [regions.<R>].domain_controllers
+#
+# The list is spliced into ADsPaths (LDAP://<dc>/<dn>), so a malformed entry
+# must fail the run at load rather than silently bind somewhere unintended.
+# ---------------------------------------------------------------------------
+
+def _provider_with_region_toml(tmp_path, body: str) -> ConfigProvider:
+    settings = tmp_path / "settings.toml"
+    settings.write_text(body)
+    return ConfigProvider(config_path=settings, base_path=tmp_path)
+
+
+def test_domain_controllers_returned_in_order(tmp_path):
+    provider = _provider_with_region_toml(
+        tmp_path,
+        '[regions.CON]\n'
+        'repository_id = "2"\n'
+        'domain_controllers = ["dc02.corp.local", "dc01.corp.local"]\n',
+    )
+
+    assert provider.get_domain_controllers("CON") == ["dc02.corp.local", "dc01.corp.local"]
+
+
+def test_domain_controllers_absent_is_empty(tmp_path):
+    provider = _provider_with_region_toml(tmp_path, '[regions.CON]\nrepository_id = "2"\n')
+
+    assert provider.get_domain_controllers("CON") == []
+    # A region with no section at all, and one that was never configured.
+    assert provider.get_domain_controllers("EUR") == []
+    assert provider.get_domain_controllers("NOPE") == []
+
+
+def test_domain_controllers_unloaded_provider_is_empty(tmp_path):
+    """A missing settings.toml makes load() return early; the accessor must
+    still answer rather than raise."""
+    provider = ConfigProvider(config_path=tmp_path / "missing.toml", base_path=tmp_path)
+
+    assert provider.get_domain_controllers("CON") == []
+
+
+def test_domain_controllers_accessor_returns_a_copy(tmp_path):
+    provider = _provider_with_region_toml(
+        tmp_path, '[regions.CON]\ndomain_controllers = ["dc01.corp.local"]\n'
+    )
+
+    provider.get_domain_controllers("CON").append("evil.example.com")
+
+    assert provider.get_domain_controllers("CON") == ["dc01.corp.local"]
+
+
+def test_domain_controllers_strips_whitespace(tmp_path):
+    provider = _provider_with_region_toml(
+        tmp_path, '[regions.CON]\ndomain_controllers = ["  dc01.corp.local ", "dc02"]\n'
+    )
+
+    assert provider.get_domain_controllers("CON") == ["dc01.corp.local", "dc02"]
+
+
+@pytest.mark.parametrize(
+    "toml_value",
+    [
+        '"dc01"',  # a string, not a list
+        "[1]",
+        '[""]',
+        '["   "]',
+        '["LDAP://dc01"]',
+        '["dc01/x"]',
+        '["dc01:389"]',
+        '["dc 01"]',
+    ],
+)
+def test_domain_controllers_rejects_bad_values_by_raising(tmp_path, toml_value):
+    """A bad value is spliced into every ADsPath of the run. Falling back to
+    'no DCs' would silently re-enable serverless binding, so it raises."""
+    with pytest.raises(ValueError, match="CON"):
+        _provider_with_region_toml(
+            tmp_path, f"[regions.CON]\ndomain_controllers = {toml_value}\n"
+        )
