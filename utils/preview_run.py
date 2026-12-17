@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -82,6 +83,7 @@ class InterceptedAD:
 def preview(args, ad_override=None, tenable_override=None) -> int:
     art = Artifacts(base=args.base_path, region=args.region)
     sandbox = Path(args.sandbox) if args.sandbox else Path(tempfile.mkdtemp(prefix="armor-preview-"))
+    _refuse_unsafe_sandbox(art, sandbox)
     _build_sandbox(art, sandbox)
 
     print(_banner(art, sandbox, args))
@@ -111,6 +113,7 @@ def preview(args, ad_override=None, tenable_override=None) -> int:
 
     config = ConfigProvider(config_path=sandbox / "src" / "config" / "settings.toml",
                             base_path=sandbox)
+    _assert_resolved_inside(config, args.region, sandbox)
     state_file = QuarantineStateFile(config.get_state_path(args.region))
     approvals = ApprovalStore(state_file)
     approvals.load()
@@ -154,9 +157,19 @@ def _build_sandbox(art: Artifacts, sandbox: Path) -> None:
     (sandbox / "data").mkdir(parents=True, exist_ok=True)
     (sandbox / "logs").mkdir(parents=True, exist_ok=True)
     (sandbox / "src" / "config").mkdir(parents=True, exist_ok=True)
+    # A reused --sandbox keeps the last preview's outputs; the audit log appends
+    # by day and would mix two runs, which utils/release_blockers.py reads.
+    for stale in list((sandbox / "logs").glob("audit_*.jsonl")) + list((sandbox / "data").glob("risk_exposure_*.jsonl")):
+        stale.unlink()
     settings = sandbox / "src" / "config" / "settings.toml"
     shutil.copy2(art.settings_path, settings)
     _redirect_squire_dir(settings)
+    escaping = find_escaping_paths(settings)
+    if escaping:
+        raise SystemExit(
+            "REFUSING TO RUN: the sandbox copy of settings.toml still names a path outside the sandbox, "
+            "so this preview could write to a live location:\n  " + "\n  ".join(escaping)
+            + "\nRemove or make these relative in the real settings.toml, then run again.")
     for source in (art.state_path, art.etp_path):
         if source.exists():
             shutil.copy2(source, sandbox / "data" / source.name)
@@ -190,8 +203,12 @@ def _redirect_squire_dir(settings: Path) -> None:
         raise SystemExit(f"could not read sandbox settings.toml: {exc}")
 
     replacement = f"squire_export_dir = '{SANDBOX_SQUIRE_DIR}'\n"
+    section = ""
     for i, line in enumerate(lines):
-        if line.lstrip().startswith("squire_export_dir"):
+        header = re.match(r"\s*\[([^\[\]]+)\]", line)
+        if header:
+            section = header.group(1).strip()
+        elif section == "paths" and line.lstrip().startswith("squire_export_dir"):
             lines[i] = replacement
             break
     else:
@@ -207,6 +224,83 @@ def _redirect_squire_dir(settings: Path) -> None:
             lines.append(f"\n[paths]\n{replacement}")
 
     settings.write_text("".join(lines), encoding="utf-8")
+
+
+# Values that name a place outside the sandbox: UNC, drive letter, POSIX absolute.
+_ABSOLUTE_VALUE = re.compile(r"^(\\\\|//|[A-Za-z]:[\\/]|/)")
+# Keys whose value is a path whatever it looks like, and keys that are not paths
+# even though their value may carry slashes (a regex).
+_PATH_KEY = re.compile(r"(dir|directory|path|file|filename|folder|share|destination)$", re.IGNORECASE)
+_NOT_PATH_KEYS = {"virtual_host_pattern"}
+
+
+def find_escaping_paths(settings: Path) -> List[str]:
+    """Every string value in settings.toml that points outside the sandbox.
+
+    Checked on the sandbox COPY, after _redirect_squire_dir, so squire_export_dir
+    is expected to be clean. Anything left is a key that rewrite does not know
+    about (a second SQUIRE directory, an [squire.exports.*] table, a key added
+    later): flagged when it is absolute, UNC, drive-lettered or climbs out with
+    "..", and its key is in [paths] or is path-named, or its value is absolute
+    on its face. A relative value resolves under the sandbox and is fine.
+    """
+    import tomllib
+    try:
+        with open(settings, "rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise SystemExit(f"could not read sandbox settings.toml: {exc}")
+
+    found: List[str] = []
+
+    def escapes(value: str) -> bool:
+        value = value.strip()
+        if _ABSOLUTE_VALUE.match(value):
+            return True
+        return ".." in re.split(r"[\\/]", value)
+
+    def walk(node: Any, trail: Tuple[str, ...]) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(v, trail + (str(k),))
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, trail)
+        elif isinstance(node, str) and trail and trail[-1] not in _NOT_PATH_KEYS:
+            node = node.strip()
+            pathlike = trail[0] == "paths" or bool(_PATH_KEY.search(trail[-1]))
+            if (pathlike and escapes(node)) or _ABSOLUTE_VALUE.match(node):
+                found.append(f"{'.'.join(trail)} = {node!r}")
+
+    walk(data, ())
+    return found
+
+
+def _refuse_unsafe_sandbox(art: Artifacts, sandbox: Path) -> None:
+    """The sandbox must not be, contain, or sit inside the live install's data/logs."""
+    sb = sandbox.resolve()
+    if sb == art.base.resolve():
+        raise SystemExit(f"REFUSING TO RUN: sandbox {sandbox} is the live install root.")
+    live = [art.data.resolve(), art.logs.resolve()]
+    for place in live:
+        if sb == place or place in sb.parents:
+            raise SystemExit(f"REFUSING TO RUN: sandbox {sandbox} is or lies inside the live location {place}.")
+    for place in live:
+        if sb in place.parents:
+            raise SystemExit(f"REFUSING TO RUN: sandbox {sandbox} contains the live location {place}.")
+
+
+def _assert_resolved_inside(config, region: str, sandbox: Path) -> None:
+    """Second lock: every path the pipeline will write must resolve inside the sandbox."""
+    root = sandbox.resolve()
+    targets = {
+        "state": config.get_state_path(region), "export": config.get_export_path(region),
+        "audit": config.audit_path(region), "squire": config.get_squire_export_path(region),
+    }
+    outside = [f"{name}: {path}" for name, path in targets.items()
+               if root != Path(path).resolve() and root not in Path(path).resolve().parents]
+    if outside:
+        raise SystemExit("REFUSING TO RUN: these outputs resolve outside the sandbox:\n  " + "\n  ".join(outside))
 
 
 def _banner(art: Artifacts, sandbox: Path, args) -> str:
