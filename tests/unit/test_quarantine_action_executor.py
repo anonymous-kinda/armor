@@ -404,10 +404,19 @@ class TestMemberName(unittest.TestCase):
         self.ad.remove_from_group.assert_called_once_with(
             "CN=host1,DC=corp", "CN=Q_GRP,DC=corp", member_name=asset.name)
 
-    def test_explicit_member_name_wins_and_ghost_lookup_is_unchanged(self):
-        self.ad.get_computer_info.return_value = {"DistinguishedName": "CN=other,DC=corp"}
-        self.executor.execute("ghost.corp", "Q_GRP", "remove", "released",
-                              require_online=False, member_name="roster-cn")
-        self.ad.get_computer_info.assert_called_once_with("ghost.corp")
+    def test_ghost_dn_resolved_by_member_name_not_dns_label(self):
+        self.ad.get_computer_info.return_value = {"DistinguishedName": "CN=ghost-cn,DC=corp"}
+
+        self.executor.execute("ghostdns.corp", "Q_GRP", "remove", "released",
+                              require_online=False, member_name="ghost-cn")
+
+        self.ad.get_computer_info.assert_called_once_with("ghost-cn")
         self.ad.remove_from_group.assert_called_once_with(
-            "CN=other,DC=corp", "CN=Q_GRP,DC=corp", member_name="roster-cn")
+            "CN=ghost-cn,DC=corp", "CN=Q_GRP,DC=corp", member_name="ghost-cn")
+
+    def test_ghost_without_member_name_still_resolved_by_dns_name(self):
+        self.ad.get_computer_info.return_value = {"DistinguishedName": "CN=ghost,DC=corp"}
+
+        self.executor.execute("ghost.corp", "Q_GRP", "remove", "released", require_online=False)
+
+        self.ad.get_computer_info.assert_called_once_with("ghost.corp")

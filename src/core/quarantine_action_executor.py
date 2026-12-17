@@ -62,18 +62,20 @@ class QuarantineActionExecutor:
         # the patch. Pass an explicit online_checker to override permanently instead.
         self._online_checker = online_checker
 
-    def _resolve_asset_identity(self, asset_or_dns: Union[AssetRecord, str]):
+    def _resolve_asset_identity(self, asset_or_dns: Union[AssetRecord, str], member_name: Optional[str] = None):
         """
         Returns (dns_name, uuid, distinguished_name) for either a real AssetRecord
         (this run's inventory) or a bare short/dns name (a ghost host - fully absent
         from this run's Tenable data - which has no AssetRecord to read a DN from).
-        For a ghost host, does a single targeted AD lookup to obtain its DN.
+        For a ghost host, does a single targeted AD lookup to obtain its DN, by
+        member_name (the roster CN) when given: the first label of a DNSHostName
+        can belong to a different AD object than the one in the group.
         """
         if isinstance(asset_or_dns, AssetRecord):
             return asset_or_dns.dns_name, asset_or_dns.uuid, asset_or_dns.ad_distinguished_name
 
         dns_name = asset_or_dns
-        info = self._ad.get_computer_info(dns_name)
+        info = self._ad.get_computer_info(member_name or dns_name)
         dn = info.get('DistinguishedName', "") if info else ""
         return dns_name, "", dn
 
@@ -119,7 +121,9 @@ class QuarantineActionExecutor:
         unchanged.
         """
         action_verb = "Add to" if action == "add" else "Remove from"
-        dns_name, uuid, dn = self._resolve_asset_identity(asset_or_dns)
+        if member_name is None and isinstance(asset_or_dns, AssetRecord):
+            member_name = asset_or_dns.name
+        dns_name, uuid, dn = self._resolve_asset_identity(asset_or_dns, member_name)
 
         logger.info(f"Action Required: {action_verb} {group_name} for {dns_name}")
         logger.debug(f"Executing AD Action on DN: {dn}")
@@ -175,8 +179,6 @@ class QuarantineActionExecutor:
         # member_name is the roster CN the reconciler diffed on. It is what the
         # remove verification asks AD about: the DN being removed can name a
         # different object (via DNSHostName) than the member the group holds.
-        if member_name is None and isinstance(asset_or_dns, AssetRecord):
-            member_name = asset_or_dns.name
         result = RemoveResult.coerce(self._ad.remove_from_group(dn, group_dn, member_name=member_name))
         if result.outcome is RemoveOutcome.ALREADY_ABSENT:
             return self._record_already_absent(
