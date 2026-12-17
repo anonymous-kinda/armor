@@ -36,6 +36,9 @@ PRE_QUARANTINE = "PreQuarantine"
 _FETCHED = re.compile(r"Successfully fetched (\d+) records|Loaded (\d+) records from mock file")
 _INVENTORY = re.compile(r"Inventory built\. Total unique assets: (\d+)")
 _BUILDING = re.compile(r"Building inventory from (\d+) vulnerabilities")
+# ExecutionReport.generate_summary(): "Superseded Agent Identities: N (M findings dropped)".
+# Read only when the structured superseded_* fields are absent from the record.
+_SUPERSEDED_TEXT = re.compile(r"Superseded Agent Identities:\s*(\d+)\s*\((\d+) findings? dropped\)")
 
 
 def _exec_report(run_log: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -85,6 +88,9 @@ def build_report(args, ad=None) -> CheckReport:
     parsed = totals.get("vulns_parsed")
     in_inventory = totals.get("vulns_in_inventory")
     duplicates = totals.get("duplicates_collapsed")
+    superseded_findings, superseded_assets = _superseded(totals)
+    would_findings = int(totals.get("would_supersede_findings") or 0)
+    would_assets = int(totals.get("would_supersede_assets") or 0)
     if parsed is None:
         # Older log (or an archived run) without the structured totals: the
         # scraped number IS the parsed count, so reconstruct the raw fetch.
@@ -112,6 +118,14 @@ def build_report(args, ad=None) -> CheckReport:
     if duplicates:
         rows.append(("findings collapsed as duplicates", -duplicates, "",
                      "a repeated (asset uuid, plugin) - one survives de-duplication"))
+    if superseded_findings:
+        rows.append(("findings of superseded agent identities", -superseded_findings, "",
+                     f"{superseded_assets} stale Tenable agent UUID(s) removed in Phase 1 "
+                     "(supersede_stale_agents = true); the host's current UUID reports its own"))
+    if would_findings:
+        rows.append(("  findings that would be superseded (setting off)", would_findings, "",
+                     f"{would_assets} stale agent UUID(s) still exported as their own asset - "
+                     "reported only, nothing subtracted"))
     if building is not None and parsed is not None and building != parsed:
         report.warn("funnel.parse", "Phase 1",
                     "records handed to inventory build do not equal the records that parsed",
@@ -126,7 +140,7 @@ def build_report(args, ad=None) -> CheckReport:
     if in_inventory is not None:
         prev = in_inventory
     elif parsed is not None:
-        prev = parsed - no_id - (duplicates or 0)
+        prev = parsed - no_id - (duplicates or 0) - superseded_findings
     else:
         prev = None
     rows.append(("findings in the export", export_findings,
@@ -261,6 +275,20 @@ def _first_int(records: Sequence[Dict[str, Any]], pattern: re.Pattern) -> Option
         if m:
             return int(next(g for g in m.groups() if g))
     return None
+
+
+def _superseded(totals: Dict[str, Any]) -> Tuple[int, int]:
+    """(findings, assets) removed by agent-identity supersession this run.
+
+    The structured fields first; the report text line for a record that carries
+    the text but predates the fields; (0, 0) when neither says anything.
+    """
+    if totals.get("superseded_findings") is not None:
+        return int(totals["superseded_findings"] or 0), int(totals.get("superseded_assets") or 0)
+    m = _SUPERSEDED_TEXT.search(str(totals.get("report_text") or ""))
+    if m:
+        return int(m.group(2)), int(m.group(1))
+    return 0, 0
 
 
 def _delta(value: int, previous: Optional[int]) -> str:
