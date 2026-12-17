@@ -337,3 +337,21 @@ def test_a_bare_string_of_repositories_is_refused(tenable_service):
 def test_no_repositories_is_refused(tenable_service):
     with pytest.raises(ValueError):
         tenable_service.get_vulnerabilities(repository_ids=[])
+
+
+def test_a_repository_whose_findings_all_fail_to_parse_raises(tenable_service, mock_sc_class):
+    bad = _repo_item(9, 9)
+    del bad['firstSeen']  # first_seen drives the clock, so a missing one drops the record
+    _one_page(mock_sc_class, [_repo_item(1, 2), bad])
+
+    with pytest.raises(RuntimeError, match="repository 9"):
+        tenable_service.get_vulnerabilities(repository_ids=["2", "9"])
+
+
+def test_records_without_a_repository_do_not_hide_a_silent_one(tenable_service, mock_sc_class):
+    nameless = {'pluginID': '5', 'severity': {'id': '1'}, 'dnsName': 'h5.corp',
+                'firstSeen': '1600000000'}
+    _one_page(mock_sc_class, [_repo_item(1, 2), nameless])
+
+    with pytest.raises(RuntimeError, match="repository 9"):
+        tenable_service.get_vulnerabilities(repository_ids=["2", "9"])

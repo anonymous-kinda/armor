@@ -38,7 +38,7 @@ class QuarantineConfig:
     virtual_host_pattern: str = DEFAULT_VIRTUAL_HOST_PATTERN
 
 
-_REPOSITORY_ID_PATTERN = re.compile(r"\d+")
+_REPOSITORY_ID_PATTERN = re.compile(r"[0-9]+")
 
 
 class ConfigProvider:
