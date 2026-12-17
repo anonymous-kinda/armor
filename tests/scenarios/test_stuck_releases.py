@@ -50,7 +50,9 @@ def test_control_one_domain_controller_release_works(tmp_path, monkeypatch):
 def test_release_when_roster_is_read_on_a_lagging_dc(tmp_path, monkeypatch):
     """The roster (read DC) lists the host; the write DC no longer has it, so the
     remove is refused with 0x80072035. A correct run must not end failed and must
-    leave the host in no quarantine group once replication catches up."""
+    leave the host in no quarantine group once replication catches up. (The last
+    check cannot fail by itself, replication converges; the refused-write and
+    success checks are the real ones.)"""
     domain = _released_host_world()
     out = run(tmp_path, monkeypatch, domain, approved=[("rel01.corp.example.com", APPROVED_PLUGIN)])
     domain.replicate()
@@ -63,7 +65,8 @@ def test_release_when_roster_is_read_on_a_lagging_dc(tmp_path, monkeypatch):
 def test_every_ad_call_of_a_run_goes_to_one_domain_controller(tmp_path, monkeypatch):
     """Roster reads, binds and writes of one run must all land on the same DC."""
     domain = _released_host_world()
-    run(tmp_path, monkeypatch, domain, approved=[("rel01.corp.example.com", APPROVED_PLUGIN)])
+    out = run(tmp_path, monkeypatch, domain, approved=[("rel01.corp.example.com", APPROVED_PLUGIN)])
+    assert domain.writes("remove"), f"precondition: the run never tried to release the host ({out.reason()})"
     touched = {e["dc"] for e in domain.events if e["kind"] in ("search", "write") or
                (e["kind"] == "bind" and e["path"] != "RootDSE")}
     assert len(touched) == 1, f"one run used {len(touched)} domain controllers: {sorted(touched)}"
@@ -99,6 +102,8 @@ def test_control_nested_membership_is_not_called_success(tmp_path, monkeypatch):
     domain.put_member("ENT_Child_Group", "nest01")
     domain.put_member("ENT_Quarantined_WS_Systems", "ENT_Child_Group")
     out = run(tmp_path, monkeypatch, domain, approved=[("nest01.corp.example.com", APPROVED_PLUGIN)])
+    refused = [w for w in domain.writes("remove") if not w["ok"]]
+    assert refused, "precondition: the remove of the nested member must have been attempted and refused"
     assert not out.success, "a host held by nested membership was reported released"
     assert any(k.startswith("nest01:") for k in out.approvals_after), "approval purged for a host still held"
 
@@ -144,6 +149,7 @@ def test_approval_survives_when_only_the_pre_quarantine_remove_ran(tmp_path, mon
     domain.put_member("ENT_PreQ_WS_Systems", "dual01")
     out = run(tmp_path, monkeypatch, domain, offline=["dual01"],
               approved=[("dual01.corp.example.com", APPROVED_PLUGIN)])
+    assert out.success, out.reason()   # an offline skip is designed-for, not a failure
     assert out.in_group("workstation", "dual01"), "offline host must keep its quarantine (S-02)"
     assert any(k.startswith("dual01:") for k in out.approvals_after), \
         f"approval purged while the host is still quarantined: {sorted(out.approvals_after)}"
@@ -188,6 +194,7 @@ def test_shipped_default_keeps_the_old_behaviour_until_supersession_is_enabled(t
     out = run(tmp_path, monkeypatch, domain,
               findings=_reimaged(domain, "reimg02", old_last_seen_days=OVERDUE - 5),
               approved=[("reimg02.corp.example.com", APPROVED_PLUGIN)])
+    assert out.success, out.reason()
     assert out.in_group("workstation", "reimg02")
 
 
@@ -201,6 +208,7 @@ def test_control_two_live_agents_keep_the_host_quarantined(tmp_path, monkeypatch
               findings=_reimaged(domain, "live01", old_last_seen_days=0),
               approved=[("live01.corp.example.com", APPROVED_PLUGIN)],
               quarantine_extra=ENABLE_SUPERSESSION)
+    assert out.success, out.reason()
     assert out.in_group("workstation", "live01"), "an overdue approved finding on a live agent was released"
 
 
@@ -238,7 +246,7 @@ def test_a_silent_repository_stops_the_run_before_anything_is_released(tmp_path,
               approved=[("b01.corp.example.com", APPROVED_PLUGIN)])
     asked = {r for request in out.sc.requests for r in request}
     assert asked == {"2", "9"}, f"precondition: the run must ask for both repositories, asked {sorted(asked)}"
-    assert out.error is not None or not out.success, "run finished clean with a silent repository"
+    assert not out.success, "run finished clean with a silent repository"
     assert "9" in out.reason() and "repositor" in out.reason().lower(), \
         f"failure does not name the silent repository: {out.reason()}"
     assert not domain.writes(), f"AD was changed despite the silent repository: {domain.writes()}"

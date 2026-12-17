@@ -11,7 +11,7 @@ of whether each fix works. The REAL pipeline runs; only the two outside systems 
 * **Tenable.sc**, replaced at the pyTenable boundary (`fake_tenable.py`), so `TenableService`
   runs unmodified, including its repository filter and paging.
 
-Run (not part of the default `pytest`, because on the production base most of it is red on purpose):
+Run (not part of the default `pytest`, because on the production base most of it is red on purpose; `pytest tests/scenarios` without `-m scenario` silently deselects everything):
 
     python3 -m pytest tests/scenarios -m scenario -p no:cacheprovider -rA --tb=short
 
