@@ -26,6 +26,9 @@ class ActionRecord:
     group_name: str
     reason: str
     timestamp: datetime = field(default_factory=datetime.now)
+    # A REMOVE that AD verified was already absent (see QuarantineActionExecutor);
+    # a subset of executed actions, action_type stays "REMOVE".
+    already_absent: bool = False
 
 class ExecutionReport:
     def __init__(self, region: str, display_utc_offset_hours: int = 0):
@@ -33,6 +36,7 @@ class ExecutionReport:
         self.timestamp = datetime.now(timezone.utc)
         self._display_utc_offset_hours = display_utc_offset_hours
         self.actions: List[ActionRecord] = []
+        self.domain_controller: str = ""  # DC the run was pinned to; "" = serverless
         self.initial_states: Dict[str, List[str]] = {}  # dns_name -> [groups]
         
         # Tracking lists for final report
@@ -227,17 +231,24 @@ class ExecutionReport:
         """Not failures: an offline host is deferred to a future run by design (S-02)."""
         return sum(1 for a in self.actions if a.action_type == "SKIP_OFFLINE")
 
+    @property
+    def already_absent_count(self) -> int:
+        """REMOVEs AD verified were already absent - a subset of executed_action_count."""
+        return sum(1 for a in self.actions if a.already_absent)
+
     def record_initial_state(self, asset_name: str, groups: List[str]):
         """Record the initial AD group membership of an asset."""
         self.initial_states[asset_name] = groups
 
-    def record_action(self, asset_name: str, action: str, group: str, reason: str):
+    def record_action(self, asset_name: str, action: str, group: str, reason: str,
+                      already_absent: bool = False):
         """Record an action taken on an asset."""
         record = ActionRecord(
             asset_name=asset_name,
             action_type=action,
             group_name=group,
-            reason=reason
+            reason=reason,
+            already_absent=already_absent,
         )
         self.actions.append(record)
         logger.debug(f"Report Action Recorded: {action} {group} for {asset_name} ({reason})")
@@ -589,6 +600,7 @@ class ExecutionReport:
         lines.append(f"ARMOR-III Execution Report - {self.region}")
         local_time = self.timestamp + timedelta(hours=self._display_utc_offset_hours)
         lines.append(f"Timestamp: {local_time.strftime('%Y-%m-%d %H:%M:%S')} (UTC{self._display_utc_offset_hours:+d})")
+        lines.append(f"Domain Controller: {self.domain_controller or '(serverless)'}")
         lines.append("=" * 50)
         
         lines.append(f"\n[Input]")
@@ -619,6 +631,7 @@ class ExecutionReport:
         lines.append(f"Actions Planned: {self.planned_action_count}")
         lines.append(f"Actions Attempted: {len(self.actions)}")
         lines.append(f"  Executed: {self.executed_action_count}")
+        lines.append(f"    Already Absent (verified): {self.already_absent_count}")
         lines.append(f"  Failed: {self.failed_action_count}")
         lines.append(f"  Skipped (Offline): {self.skipped_offline_count}")
         lines.append(f"  Dropped (no group configured): {self.dropped_action_count}")

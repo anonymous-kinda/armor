@@ -100,7 +100,7 @@ def main():
             tenable_service = TenableService(creds['url'], creds['access_key'], creds['secret_key'])
 
         # 3. AD Service (single forest - one generic service instance)
-        ad_service = ADService(config_provider=config)
+        ad_service = ADService(config_provider=config, region=region)
 
         # 4. Pipeline
         repository_ids = config.get_repository_ids(region)

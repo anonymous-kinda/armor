@@ -158,7 +158,7 @@ class StubAD:
         self._apply("add", computer_dn, group_dn)
         return True
 
-    def remove_from_group(self, computer_dn, group_dn):
+    def remove_from_group(self, computer_dn, group_dn, member_name=None):
         self.writes.append(("remove", computer_dn, group_dn))
         self._apply("remove", computer_dn, group_dn)
         return True

@@ -594,3 +594,76 @@ def test_virtual_count_does_not_disturb_the_reconciliation_identities():
 
     labels = [label for label, _, _ in report.reconciliation_failures]
     assert "virtual" not in " ".join(labels).lower()
+
+
+class TestAlreadyAbsentAndDomainController:
+    def test_already_absent_counted_within_executed(self):
+        """An already-absent removal is a REMOVE that succeeded, so it stays in
+        executed_action_count; already_absent_count is a subset of it."""
+        report = ExecutionReport("CON")
+        report.record_action("ws1", "REMOVE", "CON_PreQuarantined_WS_Systems", "Released")
+        report.record_action(
+            "ws2", "REMOVE", "CON_PreQuarantined_WS_Systems",
+            "Already Absent", already_absent=True,
+        )
+        report.record_action("ws3", "ADD", "CON_Quarantined_WS_Systems", "Executed")
+
+        assert report.executed_action_count == 3
+        assert report.already_absent_count == 1
+        assert [a.already_absent for a in report.actions] == [False, True, False]
+        assert all(a.action_type in ("ADD", "REMOVE") for a in report.actions)
+
+    def test_already_absent_defaults_to_false(self):
+        report = ExecutionReport("CON")
+        report.record_action("ws1", "REMOVE", "CON_PreQuarantined_WS_Systems", "Released")
+
+        assert report.already_absent_count == 0
+
+    def test_summary_shows_already_absent_line(self):
+        report = ExecutionReport("CON")
+        lines = report.generate_summary().splitlines()
+        assert "    Already Absent (verified): 0" in lines
+
+        report.record_action(
+            "ws2", "REMOVE", "CON_PreQuarantined_WS_Systems",
+            "Already Absent", already_absent=True,
+        )
+        lines = report.generate_summary().splitlines()
+        executed_at = lines.index("  Executed: 1")
+        assert lines[executed_at + 1] == "    Already Absent (verified): 1"
+
+    def test_summary_shows_domain_controller_or_serverless(self):
+        report = ExecutionReport("CON")
+        assert report.domain_controller == ""
+        lines = report.generate_summary().splitlines()
+        assert lines[2] == "Domain Controller: (serverless)"
+        assert lines[1].startswith("Timestamp:")
+
+        report.domain_controller = "dc01.corp.example.com"
+        lines = report.generate_summary().splitlines()
+        assert lines[2] == "Domain Controller: dc01.corp.example.com"
+
+    def test_planned_actions_identity_balances_with_already_absent(self):
+        """already_absent records live inside len(actions), so the planned-vs-
+        attempted identity is untouched by them."""
+        report = _balanced_report()
+        report.planned_action_count = 4  # ADD + 2 REMOVEs attempted, 1 dropped
+        report.dropped_action_count = 1
+        report.record_action(
+            "ws2", "REMOVE", "CON_PreQuarantined_WS_Systems",
+            "Already Absent", already_absent=True,
+        )
+        report.record_action("ws3", "REMOVE", "CON_PreQuarantined_WS_Systems", "Released")
+
+        labels = [label for label, _, _ in report.reconciliation_failures]
+        assert "Planned actions accounted for" not in labels
+        assert (
+            report.planned_action_count
+            == len(report.actions) + report.dropped_action_count
+        )
+        attempted = (
+            report.executed_action_count
+            + report.failed_action_count
+            + report.skipped_offline_count
+        )
+        assert attempted == len(report.actions)

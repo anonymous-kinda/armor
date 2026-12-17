@@ -74,7 +74,7 @@ class InterceptedAD:
         self.writes.append(("ADD", computer_dn, group_dn))
         return True
 
-    def remove_from_group(self, computer_dn: str, group_dn: str) -> bool:
+    def remove_from_group(self, computer_dn: str, group_dn: str, member_name=None) -> bool:
         self.writes.append(("REMOVE", computer_dn, group_dn))
         return True
 
@@ -120,7 +120,7 @@ def preview(args, ad_override=None, tenable_override=None) -> int:
     # (utils/selftest.py builds its own Pipeline rather than going through
     # here, so nothing in-tree exercises them today.)
     tenable = tenable_override or _tenable(args, config, art)
-    ad = InterceptedAD(ad_override or _ad(config))
+    ad = InterceptedAD(ad_override or _ad(config, args.region))
 
     original_online = network_utils.is_system_online
     if args.assume_online:
@@ -236,9 +236,9 @@ def _tenable(args, config, art: Artifacts):
     return TenableService(creds["url"], creds["access_key"], creds["secret_key"])
 
 
-def _ad(config):
+def _ad(config, region):
     from src.services.ad_service import ADService
-    return ADService(config_provider=config)
+    return ADService(config_provider=config, region=region)
 
 
 def _render(result, ad: InterceptedAD, sandbox: Path, args) -> int:

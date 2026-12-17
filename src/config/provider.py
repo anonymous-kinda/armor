@@ -11,6 +11,11 @@ logger = logging.getLogger(__name__)
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 
+# A domain controller FQDN (or bare host name): letters, digits, dots, hyphens.
+# Deliberately rejects "LDAP://", "/", "\\", ":port" and whitespace - the value is
+# spliced straight into an ADsPath (LDAP://<dc>/<dn>).
+_DC_HOST_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
+
 # Fallback for [quarantine].virtual_host_pattern, defined in src/utils/
 # host_identity.py and re-exported here so `from src.config.provider import
 # DEFAULT_VIRTUAL_HOST_PATTERN` keeps working. AssetInventory needs the same
@@ -62,6 +67,7 @@ class ConfigProvider:
 
         self._system_config = SystemConfig()
         self._quarantine_config = QuarantineConfig()
+        self._domain_controllers: Dict[str, List[str]] = {}
         self._raw_config = {}
         # Compiled once here so the accessor never compiles per call and so a
         # missing settings.toml - where load() returns early - still leaves a
@@ -145,6 +151,11 @@ class ConfigProvider:
 
             # Exemptions
             self._quarantine_config.exemptions = q_conf.get("exemptions", {})
+
+            # Per-region domain controllers (validated, raises on malformed)
+            self._domain_controllers = self._parse_domain_controllers(
+                self._raw_config.get("regions", {})
+            )
             
             logger.info("Loaded configuration from settings.toml")
             
@@ -368,6 +379,46 @@ class ConfigProvider:
         """Get security group names for a region"""
         region_conf = self._raw_config.get("regions", {}).get(region, {})
         return region_conf.get("security_groups", {})
+
+    @staticmethod
+    def _parse_domain_controllers(regions_conf: dict) -> Dict[str, List[str]]:
+        """Validate every [regions.<R>].domain_controllers and return stripped values.
+
+        Absent means []. Anything malformed RAISES ValueError naming the region
+        and the value: the entries are spliced into ADsPaths, so a bad one that
+        was ignored would quietly turn into serverless binding - the very
+        behaviour pinning exists to remove.
+        """
+        parsed: Dict[str, List[str]] = {}
+        for region, region_conf in regions_conf.items():
+            if not isinstance(region_conf, dict) or "domain_controllers" not in region_conf:
+                continue
+            raw = region_conf["domain_controllers"]
+            if not isinstance(raw, list):
+                raise ValueError(
+                    f"[regions.{region}].domain_controllers must be a list of host names, got {raw!r}"
+                )
+            hosts: List[str] = []
+            for entry in raw:
+                host = entry.strip() if isinstance(entry, str) else None
+                if not host or not _DC_HOST_PATTERN.match(host):
+                    raise ValueError(
+                        f"[regions.{region}].domain_controllers entry {entry!r} is not a bare "
+                        "domain controller FQDN (no LDAP:// prefix, port, path or spaces)"
+                    )
+                hosts.append(host)
+            parsed[region] = hosts
+        return parsed
+
+    def get_domain_controllers(self, region: str) -> List[str]:
+        """Domain controller FQDNs for a region, in priority order ([] if none).
+
+        Validated strictly at load (see _parse_domain_controllers) because each
+        value is spliced into ADsPaths. A domain name given instead of a DC is
+        not caught here; it is caught later when the selector pins to the
+        RootDSE dnsHostName. Returns a copy so callers cannot mutate config.
+        """
+        return list(self._domain_controllers.get(region, []))
 
     def should_approve_pending(self, region: str) -> bool:
         """Check if approval is pending for the region."""

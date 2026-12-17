@@ -708,6 +708,7 @@ class Pipeline:
                             require_online=item.require_online,
                             online_override=online_status.get(real_dns_name),
                             disposition_note=disposition_note,
+                            member_name=item.dns_name,
                         )
                         # What was attempted and what became of it, on the
                         # host's own record. "SKIPPED_OFFLINE" is inferred
@@ -781,6 +782,12 @@ class Pipeline:
                         self.approvals.save()
                         self.snapshot_manager.remove_all_for_hosts(released_hosts)
 
+                # Which domain controller the run's AD writes went through. A
+                # test double answers with a bare mock, never a string, and an
+                # unpinned (serverless) service answers "" - both read as "none".
+                dc = getattr(self.ad, "domain_controller", "")
+                report.domain_controller = dc if isinstance(dc, str) else ""
+
                 logger.info(f"Execution complete. {actions_taken} actions logged to audit.")
 
                 # Final Report: emitted as a single structured record (full text plus
@@ -852,6 +859,8 @@ class Pipeline:
                         "actions_attempted": len(report.actions),
                         "actions_failed": report.failed_action_count,
                         "actions_skipped_offline": report.skipped_offline_count,
+                        "actions_already_absent": report.already_absent_count,
+                        "domain_controller": report.domain_controller,
                         "actions_planned": report.planned_action_count,
                         "actions_dropped_no_group": report.dropped_action_count,
                         "report_text": report_summary,
