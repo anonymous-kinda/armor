@@ -197,9 +197,10 @@ def build_fixture(root: Path) -> StubAD:
     hosts: List[Tuple[str, Optional[dict]]] = []
     rows: List[Dict[str, Any]] = []
 
-    def add(dns: str, profile: Optional[dict], findings):
+    def add(dns: str, profile: Optional[dict], findings, uuid: Optional[str] = None,
+            last_seen_days: int = 0):
         hosts.append((dns, profile))
-        host_uuid = str(uuidmod.uuid5(uuidmod.NAMESPACE_DNS, dns))
+        host_uuid = uuid or str(uuidmod.uuid5(uuidmod.NAMESPACE_DNS, dns))
         for plugin, severity, age in findings:
             rows.append({
                 "pluginID": str(plugin), "severity": {"id": "4", "name": severity},
@@ -208,7 +209,8 @@ def build_fixture(root: Path) -> StubAD:
                 "macAddress": "00:11:22:33:44:%02x" % (len(rows) % 255),
                 "pluginName": f"Synthetic finding {plugin}",
                 "firstSeen": str(int((NOW - timedelta(days=age, hours=3)).timestamp())),
-                "lastSeen": str(int(NOW.timestamp())), "patchPubDate": "-1",
+                "lastSeen": str(int((NOW - timedelta(days=last_seen_days)).timestamp())),
+                "patchPubDate": "-1",
                 "cve": "CVE-2025-0001", "exploitAvailable": "Yes",
                 "operatingSystem": "Microsoft Windows 11 Enterprise Build 22631",
                 "description": "d", "synopsis": "s", "solution": "sol",
@@ -241,6 +243,14 @@ def build_fixture(root: Path) -> StubAD:
         add(f"bypasshost{i:02d}.corp.example.com", WS, [(80808, "Critical", 40)])
     add("dupe01.corp.example.com", WS, [(10020, "Critical", 40)])      # short-name collision
     add("dupe01.other.example.com", WS, [(10021, "Critical", 2)])
+    # Re-imaged machine: Tenable still holds the OLD agent UUID's finding (last
+    # seen 20 days ago) beside the NEW agent's. Same FQDN and NetBIOS name, so it
+    # is a provable supersession. The fixture runs with supersede_stale_agents at
+    # its shipped default (off), so nothing is removed: both identities stay in
+    # the export and the survivor lists the old one in would_supersede_identities.
+    add("reimg01.corp.example.com", WS, [(10023, "Critical", 40)],
+        uuid="reimg-old-uuid", last_seen_days=20)
+    add("reimg01.corp.example.com", WS, [(10024, "Critical", 3)], uuid="reimg-new-uuid")
     # Virtual host: dns_name matches [quarantine].virtual_host_pattern, so
     # build_inventory keys it "vw:<dns>" and overwrites the uuid above. Present
     # so the clean run actually exercises is_virtual / tenable_reported_uuid -
@@ -421,12 +431,41 @@ def _ignore_bypass(asset):
         asset["vulnerabilities"][0]["suppression_reason"] = "Mass-Action Safety Cap"
 
 
+def _forget_would_supersede(asset):
+    """The report-only half stops running: the stale identity is still exported
+    beside its replacement (correct with the setting off) but nothing says so."""
+    if asset["dns_name"].startswith("reimg01"):
+        asset["would_supersede_identities"] = []
+
+
+def _would_supersede_a_live_identity(asset):
+    """Report a supersession whose identity was still reporting when the surviving
+    one appeared - a live agent that switching the setting on would drop."""
+    if asset["dns_name"].startswith("reimg01"):
+        for identity in asset.get("would_supersede_identities") or []:
+            identity["last_seen"] = asset["vulnerabilities"][0]["last_seen"]
+
+
+def _supersede_but_keep_exporting(asset):
+    """Setting-on shape with the removal missing: the identity is recorded as
+    superseded, yet the stale asset is still exported on its own line."""
+    if asset["dns_name"].startswith("reimg01") and asset.get("would_supersede_identities"):
+        asset["superseded_identities"] = asset["would_supersede_identities"]
+        asset["would_supersede_identities"] = []
+
+
 def _bad_age(asset):
     if asset["dns_name"].startswith("aging01"):
         asset["vulnerabilities"][0]["age_in_days"] = 3
 
 
 SCENARIOS: List[Tuple[str, str, str, Callable[[Path], None]]] = [
+    ("stale agent identity exported and not reported", "verify_state_consistency",
+     "state.supersession_missed", lambda root: _rewrite_export(root, _forget_would_supersede)),
+    ("a live agent identity reported as would-supersede", "verify_state_consistency",
+     "state.supersession", lambda root: _rewrite_export(root, _would_supersede_a_live_identity)),
+    ("a superseded identity still exported as an asset", "verify_state_consistency",
+     "state.supersession", lambda root: _rewrite_export(root, _supersede_but_keep_exporting)),
     ("asset phase changed behind the engine's back", "verify_decisions",
      "decisions.asset_phase", lambda root: _rewrite_export(root, _flip_phase)),
     ("A3 OU exclusion silently not applied", "verify_decisions",

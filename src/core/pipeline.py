@@ -839,6 +839,12 @@ class Pipeline:
                         "vulns_in_inventory": report.vulns_in_inventory,
                         "total_assets": report.total_assets,
                         "virtual_asset_count": report.virtual_asset_count,
+                        # Agent-identity supersession ([quarantine].supersede_stale_agents):
+                        # what was removed with it on, and what WOULD have been with it off.
+                        "superseded_assets": report.superseded_assets,
+                        "superseded_findings": report.superseded_findings,
+                        "would_supersede_assets": report.would_supersede_assets,
+                        "would_supersede_findings": report.would_supersede_findings,
                         "reconciliation_failure_count": len(reconciliation_failures),
                         "short_name_collisions": len(report.short_name_collisions),
                         # The identities themselves, not just how many. A count

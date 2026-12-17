@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -68,6 +69,7 @@ def build_report(args) -> CheckReport:
     _check_buckets(report, snapshot, recomputed, export)
     _check_approvals(report, approvals, export, art)
     _check_export_invariants(report, export)
+    _check_supersession(report, export)
     _check_reported_counts(report, art, recomputed, snapshot)
     return report
 
@@ -278,17 +280,22 @@ def _check_counts(report: CheckReport, snapshot: Dict[str, Any], recomputed: Dic
 def _check_buckets(report: CheckReport, snapshot: Dict[str, Any], recomputed: Dict[str, Any],
                    export: Sequence[Dict[str, Any]]) -> None:
     status = snapshot.get("status") or {}
-    # Exact dns_name first, short name only as a fallback: two exported assets
-    # can share a short name (a stale Tenable record alongside a fresh one), and
-    # collapsing them here would compare a snapshot record against the wrong
-    # asset - reporting a mismatch that is this tool's fault, not the run's.
+    # The record's uuid first, then exact dns_name, then short name: two exported
+    # assets can share a short name (a stale Tenable record alongside a fresh one)
+    # and even a full dns_name (a re-imaged machine's old and new agent identity,
+    # both exported while supersede_stale_agents is off). Matching on the name
+    # alone would compare a snapshot record against the wrong asset - reporting a
+    # mismatch that is this tool's fault, not the run's.
+    by_uuid = {str(a.get("uuid")): a for a in export if a.get("uuid")}
     by_dns = {(a.get("dns_name") or "").lower(): a for a in export}
     by_short: Dict[str, Dict[str, Any]] = {}
     for a in export:
         by_short.setdefault(C.short(a.get("dns_name")), a)
 
-    def lookup(dns_name: str) -> Optional[Dict[str, Any]]:
-        return by_dns.get((dns_name or "").lower()) or by_short.get(C.short(dns_name))
+    def lookup(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        dns_name = record.get("dns_name", "")
+        return (by_uuid.get(str(record.get("uuid") or ""))
+                or by_dns.get((dns_name or "").lower()) or by_short.get(C.short(dns_name)))
 
     for bucket in ("pending_approval", "exempted", "approved"):
         listed = status.get(bucket) or []
@@ -307,7 +314,7 @@ def _check_buckets(report: CheckReport, snapshot: Dict[str, Any], recomputed: Di
 
         # Every listed record must describe the same asset the export describes.
         for record in listed:
-            asset = lookup(record.get("dns_name", ""))
+            asset = lookup(record)
             if asset is None:
                 report.fail("state.bucket_vs_export", record.get("dns_name", "?"),
                             f"snapshot bucket '{bucket}' lists a host absent from the export")
@@ -467,6 +474,146 @@ def _check_export_invariants(report: CheckReport, export: Sequence[Dict[str, Any
                         "most severe one is reconciled",
                         actual=hosts, reconciled_as=winner.get("dns_name"),
                         phase=winner.get("lifecycle_phase"))
+
+
+# ---------------------------------------------------------------------------
+# Superseded agent identities (ported from armor-iii, adapted to the switch)
+#
+# A re-image gives the Tenable agent a new UUID while Tenable keeps returning the
+# old UUID's findings, frozen at their last scan. With
+# [quarantine].supersede_stale_agents = true, AssetInventory removes the stale
+# identity in Phase 1 and records it on the survivor's superseded_identities.
+# With it false (the shipped default) nothing is removed: both identities stay in
+# the export and the survivor lists the old one in would_supersede_identities.
+# These checks re-derive that decision from the export alone:
+#
+#   state.supersession         a recorded (or would-be) supersession is NOT
+#                              justified - the dangerous direction: a live
+#                              identity dropped as though it were stale hides real
+#                              findings and can release a host that should stay
+#                              quarantined. Also: a superseded identity still
+#                              exported (it was meant to be removed), or a
+#                              would-supersede identity missing from the export
+#                              (the setting was off, so nothing may have gone).
+#   state.supersession_missed  a provably stale identity is exported beside the
+#                              one that replaced it and neither list names it -
+#                              the original defect, silently unreported.
+#
+# The rule is spelled out again here from its documented definition rather than
+# imported from src/: a check that shares code with what it checks cannot
+# disagree with it.
+# ---------------------------------------------------------------------------
+
+# Asset keys the inventory synthesises when Tenable reported no UUID (or, for
+# "vw:", overwrote it). Everything else is a Tenable-reported agent UUID.
+_SYNTHETIC_KEY_PREFIXES = ("vw:", "dns:", "netbios:", "ip:")
+# Sort key for an asset whose first_seen is unparseable. Timezone-aware, like every
+# value C.parse_ts returns: a naive datetime.min would raise TypeError when compared.
+_EARLIEST = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _window(asset: Dict[str, Any]) -> Tuple[Optional[datetime], Optional[datetime]]:
+    """(earliest first_seen, latest last_seen) across an exported asset's
+    findings. last_seen is None if ANY finding has none: stale is never assumed."""
+    vulns = asset.get("vulnerabilities") or []
+    firsts = [C.parse_ts(v.get("first_seen")) for v in vulns]
+    lasts = [C.parse_ts(v.get("last_seen")) for v in vulns]
+    first = min((t for t in firsts if t is not None), default=None)
+    last = None if not lasts or any(t is None for t in lasts) else max(t for t in lasts if t is not None)
+    return first, last
+
+
+def _addresses(asset: Dict[str, Any], key: str) -> Set[str]:
+    """Every non-empty value of `key` (a MAC or an IP) on the asset and on each
+    of its findings, normalised for comparison."""
+    raw = [asset.get(key)] + [v.get(key) for v in asset.get("vulnerabilities") or []]
+    return {str(value).strip().lower().replace("-", ":") for value in raw if value and str(value).strip()}
+
+
+def _same_machine(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """No conflicting hostname evidence, and at least one corroborator agrees."""
+    a_dns, b_dns = (a.get("dns_name") or "").lower(), (b.get("dns_name") or "").lower()
+    a_netbios, b_netbios = (a.get("netbios_name") or "").lower(), (b.get("netbios_name") or "").lower()
+    if "." in a_dns and "." in b_dns and a_dns != b_dns:
+        return False
+    if a_netbios and b_netbios and a_netbios != b_netbios:
+        return False
+    return bool(
+        ("." in a_dns and a_dns == b_dns)
+        or (a_netbios and a_netbios == b_netbios)
+        or _addresses(a, "mac_address") & _addresses(b, "mac_address")
+        or _addresses(a, "ip_address") & _addresses(b, "ip_address")
+    )
+
+
+def _check_supersession(report: CheckReport, export: Sequence[Dict[str, Any]]) -> None:
+    exported_uuids = {asset.get("uuid") for asset in export}
+    reported: Dict[str, Set[str]] = {}   # survivor uuid -> identity uuids it names
+
+    for asset in export:
+        host = asset.get("dns_name") or ""
+        first_seen, _ = _window(asset)
+        for field, removed in (("superseded_identities", True),
+                               ("would_supersede_identities", False)):
+            for identity in asset.get(field) or []:
+                report.counted("state.supersession")
+                uuid = identity.get("uuid")
+                reported.setdefault(str(asset.get("uuid")), set()).add(str(uuid))
+                last_seen = C.parse_ts(identity.get("last_seen"))
+
+                if removed and uuid in exported_uuids:
+                    report.fail("state.supersession", host,
+                                "a superseded identity is still exported as an asset of its own "
+                                "- it was meant to be removed, not copied",
+                                actual=uuid)
+                if not removed and uuid not in exported_uuids:
+                    report.fail("state.supersession", host,
+                                "an identity listed as would-supersede is missing from the export "
+                                "- with supersede_stale_agents off nothing may be removed",
+                                actual=uuid)
+                if not identity.get("matched_on"):
+                    report.fail("state.supersession", host,
+                                f"{field} names an identity with no corroborating identifier "
+                                "- the same AD join key alone is not evidence of one machine",
+                                actual=uuid)
+                if last_seen is None or first_seen is None or last_seen >= first_seen:
+                    report.fail("state.supersession", host,
+                                f"{field} names an identity that was not provably stale: its "
+                                "last_seen is not before the surviving identity's first "
+                                "appearance, so it may be a live agent - dropping one hides "
+                                "real findings",
+                                expected=f"last_seen < {first_seen.isoformat() if first_seen else '?'}",
+                                actual=identity.get("last_seen"), superseded_uuid=uuid)
+
+    agents_by_name: Dict[str, List[Dict[str, Any]]] = {}
+    for asset in export:
+        uuid = str(asset.get("uuid") or "")
+        if (asset.get("name") and uuid and not uuid.startswith(_SYNTHETIC_KEY_PREFIXES)
+                and asset.get("vulnerabilities")):
+            agents_by_name.setdefault(asset["name"], []).append(asset)
+
+    for name, group in agents_by_name.items():
+        if len(group) < 2:
+            continue
+        group.sort(key=lambda a: (_window(a)[0] or _EARLIEST, str(a.get("uuid"))))
+        newest = group[-1]
+        newest_first, _ = _window(newest)
+        named = reported.get(str(newest.get("uuid")), set())
+        for older in group[:-1]:
+            report.counted("state.supersession_missed")
+            _, older_last = _window(older)
+            if str(older.get("uuid")) in named:
+                continue   # reported as would-supersede: correct with the setting off
+            if newest_first and older_last and older_last < newest_first and _same_machine(older, newest):
+                report.fail("state.supersession_missed", older.get("dns_name") or name,
+                            "a stale agent identity is exported beside the one that replaced it "
+                            "and neither superseded_identities nor would_supersede_identities "
+                            "names it - the same machine, last seen before the newer identity "
+                            "first appeared. Phase 6 keeps the MORE SEVERE of the two, so its "
+                            "frozen findings can hold the host in Quarantine indefinitely",
+                            actual=older.get("uuid"), current_uuid=newest.get("uuid"),
+                            older_last_seen=older_last.isoformat(),
+                            current_first_seen=newest_first.isoformat())
 
 
 def _check_reported_counts(report: CheckReport, art: Artifacts, recomputed: Dict[str, Any],
