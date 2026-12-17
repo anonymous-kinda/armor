@@ -40,8 +40,11 @@ Reasons (an exception carries one or more):
   X-NO-RECORD      The key is listed but the export has no record for the host.
   X-NO-FINDING     The export has records for the host, but none carries this plugin, so nothing
                    in the export says the key is still true.
+  X-UNLISTED       The export carries the finding but did not mark it as listed for approval
+                   (`in_snapshot` on the finding, `pending_approval` in the record's
+                   `snapshot_buckets`), so the export and the list disagree about this key.
 
-X-DUPLICATE, X-STALE-IDENTITY, X-NO-RECORD and X-NO-FINDING are report-only codes outside the
+X-DUPLICATE, X-STALE-IDENTITY, X-NO-RECORD, X-NO-FINDING and X-UNLISTED are report-only codes outside the
 design's section 4 catalog. They lean toward exception on purpose; once supersession records its
 decline reasons, X-DUPLICATE maps to X-DISAGREE or the B-OVERLAP badge.
 
@@ -54,9 +57,11 @@ Badges (shown and counted, never make an exception):
                    read as a disagreement with AD.
 
 The tool refuses (exit 2) rather than report on mismatched inputs: a state file with no snapshot,
-an export line with no run_timestamp, export lines from two runs, or an export whose run did not
-start within MAX_RUN_GAP_HOURS before the snapshot. A report built from two different runs would be
-silently wrong.
+an export line with no run_timestamp, export lines from two runs, an export whose run did not
+start within MAX_RUN_GAP_HOURS before the snapshot, an empty export beside a non-empty list, an
+export that carries pending keys' findings but lists none of them (the same run's snapshot stamps `in_snapshot` on each
+listed finding, so an export from another run lists none of them, whatever its clock says), or an
+input that does not parse. A report built from two different runs would be silently wrong.
 
 Age is measured at the snapshot's own timestamp, not at "now", so re-running the report later
 gives the same answer.
@@ -77,11 +82,12 @@ import _common as C
 
 DEFAULT_STALE_DAYS = 30
 MAX_RUN_GAP_HOURS = 12            # export run start to snapshot; daily runs are 24 h apart
+APPROVABLE_PHASE = "QUARANTINE"   # promote_to_approvals skips any other snapshot phase
 
 
 class InputMismatch(Exception):
     """The inputs cannot be reported on together; main() exits 2."""
-APPROVABLE_PHASE = "QUARANTINE"   # promote_to_approvals skips any other snapshot phase
+
 
 
 def _domain(dns_name: str) -> str:
@@ -109,6 +115,12 @@ def _finding_last_seen_days(record: Dict[str, Any], plugin: str, at: datetime) -
         if str(v.get("plugin_id")) == plugin:
             return _days(at, v.get("last_seen"))
     return None
+
+
+def _listed(record: Dict[str, Any], plugin: str) -> bool:
+    """The same run's snapshot put this record's finding for `plugin` in pending_approval."""
+    return "pending_approval" in (record.get("snapshot_buckets") or []) and any(
+        str(v.get("plugin_id")) == plugin and v.get("in_snapshot") is True for v in C.iter_vulns(record))
 
 
 def _is_windows(text: Any) -> bool:
@@ -169,7 +181,10 @@ def _classify(host: str, plugin: str, records: List[Dict[str, Any]], at: datetim
         elif not _is_windows(guesses[0]) and "X-OS" not in reasons:
             reasons.append("X-OS")
 
-    order = ["X-NO-RECORD", "X-NO-FINDING", "X-AGE", "X-STALE-IDENTITY", "X-DUPLICATE", "X-COLLISION", "X-OS"]
+    if "X-NO-FINDING" not in reasons and not any(_listed(r, plugin) for r in records):
+        reasons.append("X-UNLISTED")
+
+    order = ["X-NO-RECORD", "X-NO-FINDING", "X-UNLISTED", "X-AGE", "X-STALE-IDENTITY", "X-DUPLICATE", "X-COLLISION", "X-OS"]
     return {"reasons": sorted(reasons, key=order.index), "badges": badges, "evidence": evidence}
 
 
@@ -204,6 +219,12 @@ def build_report(state: Dict[str, Any], export: Sequence[Dict[str, Any]],
             plugin = str(v.get("plugin_id"))
             keys.setdefault(f"{host}:{plugin}", {"host": host, "plugin_id": plugin,
                                                    "severity": v.get("severity", "")})
+
+    if keys and not export:
+        raise InputMismatch("the export is empty but the approval list is not")
+    carried = [(k, r) for k in keys.values() for r in by_host.get(k["host"], []) if _has_plugin(r, k["plugin_id"])]
+    if carried and not any(_listed(r, k["plugin_id"]) for k, r in carried):
+        raise InputMismatch("the export lists none of the pending keys: it is not the snapshot's run")
 
     items = []
     for key in sorted(keys):
@@ -290,10 +311,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if out_path is not None and (out_path == data_dir or data_dir in out_path.parents):
         print(f"--json may not point into the data folder: {out_path}", file=sys.stderr)
         return 2
-    state = json.loads(state_path.read_text(encoding="utf-8"))
     try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
         report = build_report(state, C.load_ndjson(export_path), stale_days=args.stale_days)
-    except InputMismatch as exc:
+    except (InputMismatch, ValueError) as exc:   # json.JSONDecodeError is a ValueError
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     print(render(report, args.summary_only))

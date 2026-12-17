@@ -33,12 +33,16 @@ def state(*records, ts=RUN):
                                                      "exempted": [], "approved": []}}}
 
 
-def rec(dns, uuid, seen, tos="Microsoft Windows 11", ados="Windows 11 Enterprise", would=(), run_ts=RUN_START):
+def rec(dns, uuid, seen, tos="Microsoft Windows 11", ados="Windows 11 Enterprise", would=(), run_ts=RUN_START,
+        listed=True):
     """An export line. `seen` maps plugin_id -> days since last seen (None = Tenable gave no last-seen)."""
+    """`listed` = the same run's snapshot put this record's findings in pending_approval."""
     return {"name": dns.split(".")[0].lower(), "dns_name": dns, "uuid": uuid, "run_timestamp": run_ts,
+            "snapshot_buckets": ["pending_approval"] if listed else [], "in_snapshot": listed,
             "tenable_operating_system": tos, "ad_operating_system": ados,
             "would_supersede_identities": [{"uuid": u} for u in would],
-            "vulnerabilities": [{"plugin_id": p, "last_seen": (ago(d) if d is not None else None)}
+            "vulnerabilities": [{"plugin_id": p, "in_snapshot": listed,
+                                 "last_seen": (ago(d) if d is not None else None)}
                                 for p, d in seen.items()]}
 
 
@@ -128,7 +132,7 @@ def test_blank_tenable_os_is_not_x_os():
 
 
 def test_pending_key_with_no_export_record_is_an_exception():
-    rep = build(state(pending("pc1.a.test", "u1", ["100"])), [])
+    rep = build(state(pending("pc1.a.test", "u1", ["100"])), [rec("pc9.a.test", "u9", {"100": 1})])
     assert key(rep, "pc1:100")["reasons"] == ["X-NO-RECORD"]
 
 
@@ -296,3 +300,30 @@ def test_plugin_held_only_by_a_record_supersession_would_retire_is_x_stale_ident
     item = key(rep, "pc1:100")
     assert item["class"] == "exception"
     assert "X-STALE-IDENTITY" in item["reasons"]
+
+
+def test_export_of_an_earlier_run_inside_the_window_is_refused(tmp_path):
+    # a run that stopped between Phase 4 and Phase 7 leaves a new snapshot beside the old export;
+    # the old export never listed this key, whatever its clock says
+    lines = [rec("pc1.a.test", "u1", {"100": 1}, run_ts="2026-12-14T03:00:00+00:00", listed=False)]
+    assert ae.main(["--region", "ENT", "--data", str(_data(tmp_path, lines=lines))]) == 2
+
+
+def test_a_key_the_export_did_not_list_is_an_exception():
+    rep = build(state(pending("pc1.a.test", "u1", ["100"]), pending("pc2.a.test", "u2", ["100"])),
+                [rec("pc1.a.test", "u1", {"100": 1}), rec("pc2.a.test", "u2", {"100": 1}, listed=False)])
+    assert key(rep, "pc1:100")["class"] == "clear"
+    assert key(rep, "pc2:100")["reasons"] == ["X-UNLISTED"]
+
+
+def test_empty_export_with_a_pending_list_is_refused(tmp_path):
+    assert ae.main(["--region", "ENT", "--data", str(_data(tmp_path, lines=[]))]) == 2
+
+
+def test_unreadable_inputs_are_exit_2(tmp_path):
+    data = _data(tmp_path)
+    (data / "quarantine_state_ENT.json").write_text("{not json")
+    assert ae.main(["--region", "ENT", "--data", str(data)]) == 2
+    data2 = _data(tmp_path / "b" if (tmp_path / "b").mkdir() is None else tmp_path)
+    (data2 / "risk_exposure_ENT.jsonl").write_text("{not json\n")
+    assert ae.main(["--region", "ENT", "--data", str(data2)]) == 2

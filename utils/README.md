@@ -228,10 +228,13 @@ Quarantine phase as `clear` or `exception`. Exception reasons: `X-NO-RECORD` (no
 `X-COLLISION` (records from more than one domain), `X-DUPLICATE` (more than one live record),
 `X-STALE-IDENTITY` (only a would-be-superseded identity holds the plugin), `X-AGE` (a holding record
 not seen within `--stale-days` of the snapshot, or never), `X-OS` (Tenable says non-Windows, AD says
-Windows), `X-NO-FINDING` (the host has records but none carries the plugin). Badges that never make
+Windows), `X-NO-FINDING` (the host has records but none carries the plugin), `X-UNLISTED` (the export
+carries the finding but did not mark it `in_snapshot`). Badges that never make
 an exception: `B-FINDING-AGE`, `B-REPLACED`, `B-OS-AMBIGUOUS`. `X-DUPLICATE`, `X-STALE-IDENTITY`,
-`X-NO-RECORD` and `X-NO-FINDING` are report-only codes outside the design's catalog. It refuses (exit 2)
-a state file with no snapshot, an export from a different run than the snapshot (by `run_timestamp`),
+`X-NO-RECORD`, `X-NO-FINDING` and `X-UNLISTED` are report-only codes outside the design's catalog. It refuses (exit 2)
+a state file with no snapshot, an input that does not parse, an empty export beside a non-empty list,
+an export from a different run than the snapshot (by `run_timestamp`, and by the export listing none
+of the pending keys `in_snapshot`),
 and a `--json` path inside `--data`. It is a report only:
 it writes nothing but `--json`, imports nothing from `src/`, and no run, approval or flag reads it.
 `--summary-only` prints counts with no host names. Design: armor-iii
