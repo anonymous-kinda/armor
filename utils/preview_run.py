@@ -131,7 +131,8 @@ def preview(args, ad_override=None, tenable_override=None) -> int:
             audit=AuditLogger(config.audit_path(args.region)),
             circuit_breaker=CircuitBreaker(max_actions=config.quarantine.circuit_breaker_threshold),
             export_path=config.get_export_path(args.region),
-            repository_id=args.repository_id or config.get_repository_id(args.region),
+            repository_ids=(ConfigProvider.split_repository_ids(args.repository_id, "--repository-id")
+                            if args.repository_id else config.get_repository_ids(args.region)),
             region=args.region,
         )
         result = pipeline.execute(args.region)

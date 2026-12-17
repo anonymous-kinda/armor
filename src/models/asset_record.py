@@ -1,7 +1,22 @@
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import List, Optional, Set
 from src.models.vuln_record import VulnRecord
 from src.models.enums import LifecyclePhase
+
+@dataclass
+class SupersededIdentity:
+    """One stale Tenable agent identity recognised as an earlier image of the
+    machine an AssetRecord describes (a re-image gives the agent a new UUID
+    while Tenable keeps returning the old UUID's frozen findings).
+    DIAGNOSTIC ONLY: nothing reads it to decide a phase or an AD action."""
+    uuid: str
+    first_seen: Optional[datetime]
+    last_seen: Optional[datetime]
+    finding_count: int
+    plugin_ids: List[str]
+    matched_on: List[str]  # subset of fqdn, netbios, mac, ip
+
 
 @dataclass
 class AssetRecord:
@@ -262,6 +277,12 @@ class AssetRecord:
     # ["REMOVE from CON_Quarantined_SVR_Systems: SKIPPED_OFFLINE"]. Empty means
     # the host was already where it should be and no action was planned.
     reconciliation_actions: List[str] = field(default_factory=list)
+
+    # Stale agent identities removed from this host (supersession ON), or that
+    # WOULD have been removed (supersession OFF, the default - nothing is
+    # removed, this is the report-only column). Diagnostic only.
+    superseded_identities: List[SupersededIdentity] = field(default_factory=list)
+    would_supersede_identities: List[SupersededIdentity] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.hostname:

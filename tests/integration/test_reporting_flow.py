@@ -33,7 +33,7 @@ class TestReportingFlow(unittest.TestCase):
         self.config.should_approve_pending.return_value = False
         self.config.audit_path = tmp_path / "audit.json"
         self.config.get_state_path.return_value = tmp_path / "quarantine_state_test.json"
-        self.config.get_repository_id.return_value = "1"
+        self.config.get_repository_ids.return_value = ["1"]
         self.config.get_vip_groups.return_value = []
         self.config.system.display_utc_offset_hours = 0 # Fix: ExecutionReport needs a real int, not a MagicMock, for timedelta math
 

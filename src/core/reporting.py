@@ -192,6 +192,10 @@ class ExecutionReport:
         # treating it as an unexplained residual would make every duplicate look
         # like a silently lost finding.
         self.duplicates_collapsed: int = 0
+        self.superseded_findings: int = 0
+        self.superseded_assets: int = 0
+        self.would_supersede_findings: int = 0
+        self.would_supersede_assets: int = 0
 
         # Findings that no rule ever got to weigh in on, by cause: the
         # per-scope-reason counts are findings on hosts the A1 SCOPE GATE
@@ -398,7 +402,9 @@ class ExecutionReport:
 
     def record_inventory_totals(
         self, fetched: int, parsed: int, in_inventory: int, assets: int,
-        duplicates_collapsed: int = 0,
+        duplicates_collapsed: int = 0, superseded_findings: int = 0,
+        superseded_assets: int = 0, would_supersede_assets: int = 0,
+        would_supersede_findings: int = 0,
     ) -> None:
         """Record Phase 1's input totals: raw Tenable records, records that
         parsed into findings, findings that made it into the inventory, the
@@ -408,6 +414,10 @@ class ExecutionReport:
         self.vulns_in_inventory = in_inventory
         self.total_assets = assets
         self.duplicates_collapsed = duplicates_collapsed
+        self.superseded_findings = superseded_findings
+        self.superseded_assets = superseded_assets
+        self.would_supersede_assets = would_supersede_assets
+        self.would_supersede_findings = would_supersede_findings
 
     def record_dropped_vulns(self, reason: str, count: int) -> None:
         """
@@ -497,10 +507,12 @@ class ExecutionReport:
             # and made this fail on any run where Tenable repeated a finding.
             check("Findings reached inventory",
                   self.vulns_parsed,
-                  self.vulns_in_inventory + no_identifier + self.duplicates_collapsed,
+                  self.vulns_in_inventory + no_identifier + self.duplicates_collapsed
+                  + self.superseded_findings,
                   "parsed",
                   f"in inventory ({self.vulns_in_inventory}) + identifier-less "
-                  f"({no_identifier}) + duplicates ({self.duplicates_collapsed})"),
+                  f"({no_identifier}) + duplicates ({self.duplicates_collapsed}) "
+                  f"+ superseded ({self.superseded_findings})"),
             # Every finding in the inventory got a phase.
             check("Findings have a phase",
                   self.vulns_in_inventory,
@@ -596,6 +608,11 @@ class ExecutionReport:
         lines.append(f"Findings Parsed: {self.vulns_parsed}")
         lines.append(f"Findings In Inventory: {self.vulns_in_inventory}")
         lines.append(f"Duplicate Findings Collapsed: {self.duplicates_collapsed}")
+        lines.append(f"Superseded Agent Identities: {self.superseded_assets} "
+                     f"({self.superseded_findings} findings dropped)")
+        lines.append(f"Would Supersede (setting off, nothing removed): "
+                     f"{self.would_supersede_assets} identities "
+                     f"({self.would_supersede_findings} findings)")
         lines.append(f"Assets Built: {self.total_assets}")
         lines.append(f"  Identified as Virtual: {self.virtual_asset_count}")
 
