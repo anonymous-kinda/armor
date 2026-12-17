@@ -36,6 +36,9 @@ class QuarantineConfig:
     # machines, whose Tenable UUID is replaced with a synthetic key. See
     # settings.toml for the rationale and the tuning note.
     virtual_host_pattern: str = DEFAULT_VIRTUAL_HOST_PATTERN
+    # Retire a stale Tenable agent identity when a newer one for the same
+    # machine appears. OFF = report only (see AssetInventory).
+    supersede_stale_agents: bool = False
 
 class ConfigProvider:
     """
@@ -126,6 +129,16 @@ class ConfigProvider:
                 self._quarantine_config.virtual_host_pattern, re.IGNORECASE
             )
             
+            # Strict bool: the string "false" would be truthy, and a decision
+            # that changes what is quarantined must not hinge on a typo.
+            supersede = q_conf.get("supersede_stale_agents", False)
+            if not isinstance(supersede, bool):
+                raise ValueError(
+                    "[quarantine].supersede_stale_agents must be true or false, "
+                    f"got {supersede!r}"
+                )
+            self._quarantine_config.supersede_stale_agents = supersede
+
             # Exemptions
             self._quarantine_config.exemptions = q_conf.get("exemptions", {})
             
@@ -287,6 +300,11 @@ class ConfigProvider:
         if self._quarantine_config.exemptions:
             return self._quarantine_config.exemptions.get("vip_types", [])
         return []
+
+    def get_supersede_stale_agents(self) -> bool:
+        """True when a stale Tenable agent identity is removed; False (default)
+        means it is only reported. Validated as a real bool at load()."""
+        return self._quarantine_config.supersede_stale_agents
 
     def get_virtual_host_pattern(self) -> Pattern[str]:
         """Compiled, case-insensitive pattern identifying virtual machines by

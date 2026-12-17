@@ -285,7 +285,10 @@ class Pipeline:
         # Virtual-host pattern comes from config so it can be tuned without a
         # code change (see settings.toml's tuning note). Already compiled and
         # validated by ConfigProvider.load().
-        self.repo = AssetInventory(config.get_virtual_host_pattern())
+        self.repo = AssetInventory(
+            config.get_virtual_host_pattern(),
+            supersede_stale_agents=config.get_supersede_stale_agents() is True,
+        )
 
     def execute(self, region: Optional[str] = None) -> PipelineResult:
         """
@@ -361,6 +364,10 @@ class Pipeline:
                     in_inventory=in_inventory,
                     assets=len(self.repo.assets),
                     duplicates_collapsed=self.repo.duplicates_collapsed,
+                    superseded_findings=self.repo.superseded_findings,
+                    superseded_assets=self.repo.superseded_assets,
+                    would_supersede_assets=self.repo.would_supersede_assets,
+                    would_supersede_findings=self.repo.would_supersede_findings,
                 )
 
                 logger.debug(f"Inventory Summary: Total Assets={len(self.repo.assets)}, Total Vulnerabilities={len(vulns)}")
