@@ -173,14 +173,14 @@ def test_remove_aimed_at_wrong_group_is_blocked_not_released():
     # the preview's fake success leaves END == [SVR_Q]
     rep = run([asset("a", "Compliant", ["SVR_Q"], ["REMOVE WS_Q: EXECUTED"], typ="workstation")])
     h = one(rep, "a")
-    assert h["reason"] == "blocked_wrong_group"
+    assert h["reason"] == "unclear_group_filing"
     assert h["groups_before"] == ["SVR_Q"]
     assert "wrong_group_type" in h["flags"]
 
 
 def test_host_in_both_groups_of_one_tier_is_not_a_clean_release():
     rep = run([asset("a", "Compliant", ["SVR_Q"], ["REMOVE WS_Q: EXECUTED"])])
-    assert one(rep, "a")["reason"] == "blocked_wrong_group"
+    assert one(rep, "a")["reason"] == "unclear_group_filing"
 
 
 def test_tier_change_still_reconstructs_before():

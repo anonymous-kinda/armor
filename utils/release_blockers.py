@@ -35,7 +35,17 @@ Reasons, one per host:
   blocked_offline        Quarantine REMOVE skipped: host did not answer
   blocked_ad_error       group or computer DN could not be resolved / AD refused
   blocked_no_group_config  no group configured for the REMOVE
-  blocked_wrong_group    REMOVE is aimed at the group the host's TYPE implies, but the
+  unclear_group_filing   the REMOVE is aimed at the group the host's TYPE implies, but
+                         the export does not show the host in it. Two causes look
+                         identical here: the host is filed only in the OTHER group of
+                         that tier (real AD refuses, 0x80072035, host stays), or it is
+                         in BOTH groups (the remove works, the host stays in the other).
+                         Either way it is not a clean release. A preview cannot show
+                         the first: it intercepts the write and reports success.
+  blocked_offline        Quarantine REMOVE skipped: host did not answer
+  blocked_ad_error       group or computer DN could not be resolved / AD refused
+  blocked_no_group_config  no group configured for the REMOVE
+  unclear_group_filing    REMOVE is aimed at the group the host's TYPE implies, but the
                          host is filed in the other group of that tier; real AD refuses
                          it (0x80072035) and the host stays. A preview cannot show that
                          failure - it intercepts the write and reports success
@@ -75,7 +85,7 @@ _ACTION_DROPPED = re.compile(r"^(ADD|REMOVE)\s+.+:\s+NO GROUP CONFIGURED$")
 _AUDIT = re.compile(r"^(released|released_pre_q)(_skipped_offline|_failed)?$")
 
 # When one host has several planned REMOVEs, the most blocking one is its reason.
-_REMOVE_PRECEDENCE = ["blocked_ad_error", "blocked_no_group_config", "blocked_wrong_group", "blocked_offline",
+_REMOVE_PRECEDENCE = ["blocked_ad_error", "blocked_no_group_config", "unclear_group_filing", "blocked_offline",
                       "tier_change", "would_release"]
 
 
@@ -220,7 +230,7 @@ def build_report(export: List[Dict[str, Any]], audit: List[Dict[str, Any]], name
             kinds = []
             for r in removes:
                 if r["group"] in wrong:
-                    kinds.append("blocked_wrong_group")
+                    kinds.append("unclear_group_filing")
                 elif r["outcome"] == "SKIPPED_OFFLINE":
                     kinds.append("blocked_offline")
                 elif r["outcome"] == "FAILED":

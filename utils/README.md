@@ -221,7 +221,7 @@ python utils/release_blockers.py --region ENT --sandbox /scratch/preview --prior
 ```
 
 Lists every host in a quarantine or pre-quarantine group when the preview started, with one reason
-(`would_release`, `tier_change`, `blocked_offline`, `blocked_ad_error`, `stays_open_findings`,
+(`would_release`, `tier_change`, `blocked_offline`, `blocked_ad_error`, `unclear_group_filing`, `stays_open_findings`,
 `stays_pending_approval`, `stays_unexplained`, ...), flags (`wrong_group_type`, `in_both_tiers`,
 `duplicate_identity`, `prior_remove_failed`) and evidence for hosts held by findings: count, oldest age
 and Tenable's last-seen age, classed `fresh` / `stale` / `unknown` against `--stale-days`. It does not
