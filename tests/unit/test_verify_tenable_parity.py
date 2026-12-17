@@ -103,3 +103,16 @@ def test_two_exported_identities_but_one_live_row_is_drift_not_a_field_fail():
     assert fails(report) == []
     assert report.compared["tenable.field_parity"] == 1
     assert any(f.check == "tenable.presence" and f.severity == "INFO" for f in report.findings)
+
+
+def test_agent_and_agentless_identity_each_compared_against_its_own_row():
+    # An agentless scan (no UUID, keyed dns:...) beside an agent of the same host:
+    # each has its own live row, so both are field-compared and nothing is drift.
+    agentless = "dns:host1.example.test"
+    raw = [row(NEW_UUID, "100", NEW_FIRST), row("", "100", OLD_FIRST)]
+    export = [exported_asset(NEW_UUID, [vuln(NEW_UUID, "100", NEW_DT)]),
+              # The asset is keyed dns:...; the finding itself keeps Tenable's empty uuid.
+              exported_asset(agentless, [vuln("", "100", OLD_DT)])]
+    report = compare(raw, export)
+    assert fails(report) == []
+    assert report.compared["tenable.field_parity"] == 2

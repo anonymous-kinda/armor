@@ -244,21 +244,33 @@ def _index_export(export: Sequence[Dict[str, Any]]) -> Dict[Tuple[str, str], Lis
 
 
 def _matching_row(live_rows: Sequence[Dict[str, Any]], vuln: Dict[str, Any]) -> Dict[str, Any]:
-    """The live row of the same Tenable UUID as the exported finding, else the first.
+    """The exported finding's own live row (same Tenable UUID, or no UUID for an
+    agentless identity - see _same_uuid), else the first.
 
     `tenable_reported_uuid` first: on a virtual host the export's `uuid` is the
     synthetic `vw:<dns_name>` key and the value Tenable sent is kept there.
     """
-    want = str(vuln.get("tenable_reported_uuid") or vuln.get("uuid") or "").lower()
     for r in live_rows:
-        if want and str(r.get("uuid") or "").lower() == want:
+        if _same_uuid(r, vuln):
             return r
     return live_rows[0]
 
 
+# Keys the inventory synthesises when Tenable reported no UUID (an agentless scan).
+# The finding normally keeps an empty uuid (only the asset gets the key); either
+# way, such a finding's own live row is one with no uuid. "vw:" is not here: a virtual
+# host keeps the UUID Tenable sent in tenable_reported_uuid.
+_NO_UUID_PREFIXES = ("dns:", "netbios:", "ip:")
+
+
 def _same_uuid(row: Dict[str, Any], vuln: Dict[str, Any]) -> bool:
+    """Whether `row` is the exported finding's own live row."""
+    have = str(row.get("uuid") or "").lower()
+    own = str(vuln.get("uuid") or "").lower()
+    if not vuln.get("tenable_reported_uuid") and (not own or own.startswith(_NO_UUID_PREFIXES)):
+        return have == ""
     want = str(vuln.get("tenable_reported_uuid") or vuln.get("uuid") or "").lower()
-    return bool(want) and str(row.get("uuid") or "").lower() == want
+    return bool(want) and have == want
 
 
 def _compare_counts(report: CheckReport, live, exported) -> None:
