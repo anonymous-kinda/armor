@@ -21,10 +21,10 @@
   Seeding puts:
     release     -> groups.workstation        (target is COMPLIANT, host is online: expect a verified REMOVE)
     offline     -> groups.workstation        (expect SKIP_OFFLINE, membership and approvals kept)
-    wrong_type  -> groups.workstation        (a server filed in the workstation group: expect a REMOVE aimed
-                                              at the group it is actually in)
-    both_tiers  -> groups.workstation AND groups.server   (both groups of one tier: expect the
-                                              'member of both groups of one tier' WARNING and two REMOVEs)
+    wrong_type  -> groups.workstation        (a server filed in the workstation group: outcome depends on
+                                              the code under test, see docs/fake_group_test_run.md)
+    both_tiers  -> groups.workstation AND groups.server   (both groups of one tier: outcome depends on the code under
+                                              test, see docs/fake_group_test_run.md)
 
 .EXAMPLE
   .\seed_fake_groups.ps1 -Mode Report -Plan .\plan.json -FakeGroups .\fakes.toml -Source D:\armor -Out .\before.csv
