@@ -296,16 +296,24 @@ def only_get_leaves_the_process(monkeypatch):
     import http.client
     real_put, real_end = http.client.HTTPConnection.putrequest, http.client.HTTPConnection.endheaders
 
+    bad = []        # recorded as well as raised: code under test may swallow the exception, the teardown may not
+
     def putrequest(self, method, *a, **k):
-        assert method == "GET", f"non-GET request attempted: {method}"
+        if method != "GET":
+            bad.append(f"non-GET request attempted: {method}")
+            raise AssertionError(bad[-1])
         return real_put(self, method, *a, **k)
 
     def endheaders(self, message_body=None, **k):
-        assert message_body is None, "a request body was attempted"
+        if message_body is not None:
+            bad.append("a request body was attempted")
+            raise AssertionError(bad[-1])
         return real_end(self, message_body, **k)
 
     monkeypatch.setattr(http.client.HTTPConnection, "putrequest", putrequest)
     monkeypatch.setattr(http.client.HTTPConnection, "endheaders", endheaders)
+    yield
+    assert not bad, bad
 
 
 def test_counts_only_text_has_no_names(ise, tmp_path, monkeypatch):
