@@ -33,6 +33,14 @@ class IseApiError(RuntimeError):
         self.message = message
 
 
+def normalize_mac(mac: str) -> str:
+    """aa:bb:cc:dd:ee:ff from any common spelling (colons, dashes, dots, none); "" when it is not exactly 12 hex digits."""
+    hexes = "".join(c for c in (mac or "") if c in "0123456789abcdefABCDEF")
+    if len(hexes) != 12:
+        return ""
+    return ":".join(hexes[i:i + 2] for i in range(0, 12, 2)).lower()
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.URLError(f"ISE answered with a redirect (HTTP {code}); redirects are refused")
@@ -53,8 +61,10 @@ class ReadOnlyIseClient:
 
     def __init__(self, base_url: str, user: str, password: str, timeout: float = 10.0, retries: int = 2,
                  backoff: Sequence[float] = (0.5, 1.5), max_calls_per_second: float = 20.0,
-                 ca_bundle: Optional[str] = None, sleep: Callable[[float], None] = time.sleep,
+                 ca_bundle: Optional[str] = None, allow_http: bool = False, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic):
+        if not base_url.lower().startswith("https://") and not allow_http:
+            raise ValueError("ISE URL must be https:// (the credentials travel in every request)")
         self._base = base_url.rstrip("/")
         self._auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
         self._timeout, self._retries, self._backoff = timeout, retries, tuple(backoff)
@@ -99,13 +109,18 @@ class ReadOnlyIseClient:
                 raise err from e
             raise IseApiError(e.code, msg) from e
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-            raise IseUnreachable(str(e)) from e
+            err = IseUnreachable(str(e))
+            err.transient = "redirect" not in str(e).lower()     # a refused redirect will not fix itself
+            raise err from e
 
     def _list(self, path: str) -> List[dict]:
         rows: List[dict] = []
         total = None
         for page in range(1, self.MAX_PAGES + 1):
-            sr = self._get(f"{path}?size={self.PAGE_SIZE}&page={page}")["SearchResult"]
+            answer = self._get(f"{path}?size={self.PAGE_SIZE}&page={page}")
+            if not isinstance(answer, dict) or not isinstance(answer.get("SearchResult"), dict):
+                raise IseUnreachable(f"{path}: unexpected answer (no SearchResult)")
+            sr = answer["SearchResult"]
             total = sr.get("total", total)
             got = sr.get("resources", [])
             rows.extend(got)
@@ -124,13 +139,21 @@ class ReadOnlyIseClient:
         out: Dict[str, str] = {}
         for r in self._list("/ers/config/ancendpoint"):
             if "macAddress" in r and "policyName" in r:       # older ISE and simple simulators list both inline
-                out[r["macAddress"].lower()] = r["policyName"]
-                continue
-            try:
-                rec = self._get(f"/ers/config/ancendpoint/{r['id']}")["ErsAncEndpoint"]
-            except IseApiError as e:
-                raise IseUnreachable(f"ANC id listed but not readable ({e.status}); the roster cannot be trusted") from e
-            out[rec["macAddress"].lower()] = rec["policyName"]
+                rec = r
+            else:
+                try:
+                    answer = self._get(f"/ers/config/ancendpoint/{r['id']}")
+                except IseApiError as e:
+                    raise IseUnreachable(f"ANC id listed but not readable ({e.status}); the roster cannot be trusted") from e
+                if not isinstance(answer, dict) or not isinstance(answer.get("ErsAncEndpoint"), dict):
+                    raise IseUnreachable("ANC record without ErsAncEndpoint; the roster cannot be trusted")
+                rec = answer["ErsAncEndpoint"]
+            mac = normalize_mac(rec.get("macAddress", ""))
+            if not mac or not rec.get("policyName"):
+                raise IseUnreachable("ANC record with an unreadable MAC or no policy; the roster cannot be trusted")
+            if mac in out:
+                raise IseUnreachable("two ANC rows name the same MAC; the roster cannot be trusted")
+            out[mac] = rec["policyName"]
         return out
 
     def list_policies(self) -> List[str]:

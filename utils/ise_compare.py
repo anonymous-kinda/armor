@@ -26,34 +26,38 @@ runtime arguments (--policy KEY=NAME, or --policy-file); none are stored in the 
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from ise_readonly import IseApiError, IseUnreachable, ReadOnlyIseClient  # noqa: E402
+from ise_readonly import IseApiError, IseUnreachable, ReadOnlyIseClient, normalize_mac  # noqa: E402
 
 POLICY_KEYS = ("quarantine_server", "quarantine_workstation", "pre_quarantine_server", "pre_quarantine_workstation")
 _TIER = {"quarantine": "quarantine", "prequarantine": "pre_quarantine", "pre_quarantine": "pre_quarantine"}
 _SEVERITY = {"quarantine": 2, "pre_quarantine": 1}
 
 
-def normalize_mac(mac: str) -> str:
-    hexes = "".join(c for c in (mac or "") if c in "0123456789abcdefABCDEF")
-    if len(hexes) != 12:
-        return ""
-    return ":".join(hexes[i:i + 2] for i in range(0, 12, 2)).lower()
-
-
 def short_name(host: str) -> str:
     return (host or "").strip().lower().split(".")[0]
 
 
+_PLACEHOLDER_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"}
+
+
+def _macs_of(value) -> Set[str]:
+    """Every MAC in one field; a multi-NIC host can report several separated by newlines, commas or semicolons."""
+    out = {normalize_mac(t) for t in re.split(r"[\s,;]+", str(value or ""))}
+    return out - {""} - _PLACEHOLDER_MACS
+
+
 def load_export(path: Path) -> Dict[str, dict]:
-    """host short name -> {tier, kind, macs}. A short name that several records share resolves like the production
-    reconciler does: the more severe outcome wins; the MACs of every record are kept (they are the same machine)."""
-    hosts: Dict[str, dict] = {}
+    """host short name -> {tier, kind, macs, collision}. When several records share a short name the winner is chosen
+    as pipeline._build_reconciliation_inputs does (most severe outcome, then in_scope, then dns_name) and only the
+    winner's MACs are used: two different machines can share a short name across domains."""
+    records: Dict[str, List[dict]] = {}
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             if not line.strip():
@@ -69,13 +73,16 @@ def load_export(path: Path) -> Dict[str, dict]:
             kind = a.get("asset_type")
             if kind not in ("server", "workstation"):
                 tier = None                      # unknown type: the reconciler never targets it
-            macs = {normalize_mac(a.get("mac_address", ""))}
-            macs |= {normalize_mac(v.get("mac_address", "")) for v in a.get("vulnerabilities", []) or []}
-            macs.discard("")
-            h = hosts.setdefault(name, {"tier": None, "kind": kind, "macs": set()})
-            h["macs"] |= macs
-            if _SEVERITY.get(tier, 0) > _SEVERITY.get(h["tier"], 0):
-                h["tier"], h["kind"] = tier, kind
+            macs = _macs_of(a.get("mac_address"))
+            for v in a.get("vulnerabilities", []) or []:
+                macs |= _macs_of(v.get("mac_address"))
+            records.setdefault(name, []).append({"tier": tier, "kind": kind, "macs": macs,
+                                                 "key": (_SEVERITY.get(tier, 0), bool(a.get("in_scope", True)),
+                                                         str(a.get("dns_name", "")))})
+    hosts: Dict[str, dict] = {}
+    for name, recs in records.items():
+        w = max(recs, key=lambda r: r["key"])
+        hosts[name] = {"tier": w["tier"], "kind": w["kind"], "macs": w["macs"], "collision": len(recs) > 1}
     return hosts
 
 
@@ -97,7 +104,9 @@ def compare(hosts: Dict[str, dict], anc: Dict[str, str], policies_on_ise: Iterab
         if h["tier"]:
             expected = policy_map.get(f"{h['tier']}_{h['kind']}", "")
             held = {m: anc.get(m) for m in macs}
-            if not macs:
+            if not expected:
+                status = "policy_not_configured"
+            elif not macs:
                 status = "unmappable"
             elif any(m in ambiguous for m in macs):
                 status = "ambiguous_mac"
@@ -134,6 +143,7 @@ def compare(hosts: Dict[str, dict], anc: Dict[str, str], policies_on_ise: Iterab
         "unmatched_ise_entries": {"count": sum(unmatched.values()), "policies": unmatched},
         "foreign_policy_entries": foreign,
         "ambiguous_macs": len(ambiguous),
+        "short_name_collisions": sum(1 for h in hosts.values() if h.get("collision")),
         "policies_missing_on_ise": sorted(k for k, v in policy_map.items() if v and v not in on_ise),
         "policies_not_configured": sorted(k for k in POLICY_KEYS if not policy_map.get(k)),
     }
@@ -149,18 +159,19 @@ def render(report: dict, counts: bool) -> str:
     lines = ["ISE read-only comparison (nothing was changed in ISE or AD)",
              f"  hosts in export: {c['export_hosts']}   ISE ANC entries: {c['ise_anc_entries']}",
              f"  targets (Quarantine or Pre-Quarantine): {c['targets']}"]
-    for s in ("already_applied", "would_apply", "partial", "other_policy", "unmappable", "ambiguous_mac"):
+    for s in ("already_applied", "would_apply", "partial", "other_policy", "unmappable", "ambiguous_mac", "policy_not_configured"):
         lines.append(f"    {s:16} {c['by_status'].get(s, 0)}")
     lines.append(f"  would release (hold a configured policy, not a target): {c['would_release']}")
     lines.append(f"  ISE entries matching no export host: {report['unmatched_ise_entries']['count']}")
     lines.append(f"  ISE entries holding another team's policy: {report['foreign_policy_entries']}")
     lines.append(f"  MACs claimed by more than one host: {report['ambiguous_macs']}")
+    lines.append(f"  short names shared by several export records: {report['short_name_collisions']}")
     if report["policies_missing_on_ise"]:
         lines.append(f"  WARNING: policy not on this ISE for: {', '.join(report['policies_missing_on_ise'])}")
     if report["policies_not_configured"]:
         lines.append(f"  WARNING: no policy name given for: {', '.join(report['policies_not_configured'])}")
     if not counts:
-        for s in ("would_apply", "partial", "other_policy", "unmappable", "ambiguous_mac"):
+        for s in ("would_apply", "partial", "other_policy", "unmappable", "ambiguous_mac", "policy_not_configured"):
             names = [n for n, t in report["targets"].items() if t["status"] == s]
             if names:
                 lines.append(f"  {s}: {', '.join(names)}")
@@ -203,9 +214,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     policy_map = _policy_map(a)
     try:
         hosts = load_export(Path(a.export))
-        client = ReadOnlyIseClient(a.ise_url, a.ise_user, password, ca_bundle=a.ca_bundle)
+        client = ReadOnlyIseClient(a.ise_url, a.ise_user, password, ca_bundle=a.ca_bundle,
+                                   allow_http=a.allow_insecure_http)
         report = compare(hosts, client.list_anc(), client.list_policies(), policy_map)
-    except (IseUnreachable, IseApiError, ValueError, OSError) as e:
+    except (IseUnreachable, IseApiError, ValueError, OSError, KeyError, TypeError) as e:
         print(f"FAILED, nothing was changed: {e}", file=sys.stderr)
         return 1
     out = counts_only(report) if a.counts_only else report

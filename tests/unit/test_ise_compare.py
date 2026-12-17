@@ -43,7 +43,7 @@ def ise():
 
 def client_for(ise, monkeypatch):
     monkeypatch.setenv("ARMOR_ISE_PASSWORD", "pw")
-    return ise_readonly.ReadOnlyIseClient(ise.url, "reader", "pw")
+    return ise_readonly.ReadOnlyIseClient(ise.url, "reader", "pw", allow_http=True)
 
 
 def run(ise, rows, tmp_path, monkeypatch):
@@ -116,7 +116,7 @@ def test_only_reads_reach_ise(ise, tmp_path, monkeypatch):
 def test_works_with_an_operator_account_and_fails_on_bad_credentials(ise, monkeypatch):
     c = client_for(ise, monkeypatch)
     assert c.list_policies()
-    bad = ise_readonly.ReadOnlyIseClient(ise.url, "reader", "wrong", retries=0)
+    bad = ise_readonly.ReadOnlyIseClient(ise.url, "reader", "wrong", retries=0, allow_http=True)
     with pytest.raises(ise_readonly.IseUnreachable):
         bad.list_anc()
 
@@ -159,3 +159,97 @@ def test_no_write_path_in_source(module):
         assert not re.search(rf"[\"']{verb}[\"']", code), verb
     for word in ("apply", "clear", "bulk", "ancendpoint/apply", "data=", "add_to_group", "remove_from_group"):
         assert not re.search(rf"\b{re.escape(word)}\b", code), word
+
+
+# ---- review round 1 ----------------------------------------------------------------------------------------------
+
+def test_every_request_is_a_bodyless_get_even_with_an_admin_account(ise, tmp_path, monkeypatch):
+    """An ERS Admin account would succeed at a write, so this is the test that can fail if one ever appears."""
+    import urllib.request
+    seen = []
+    real = urllib.request.OpenerDirector.open
+
+    def spy(self, req, *a, **k):
+        seen.append((req.get_method(), req.data))
+        return real(self, req, *a, **k)
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", spy)
+    ise.state.anc["aa:aa:aa:aa:aa:01"] = "ARMOR_Q_WORKSTATION"
+    before = dict(ise.state.anc)
+    monkeypatch.setenv("ARMOR_ISE_PASSWORD", "pw")
+    c = ise_readonly.ReadOnlyIseClient(ise.url, "armor", "pw", allow_http=True)
+    c.list_anc()
+    c.list_policies()
+    assert seen and all(m == "GET" and d is None for m, d in seen)
+    assert ise.state.anc == before and not ise.state.bulk
+
+
+def test_mac_formats_from_ise_are_normalised(ise, tmp_path, monkeypatch):
+    ise.state.anc["aa:aa:aa:aa:aa:01"] = "ARMOR_Q_WORKSTATION"
+    rows = [asset("a", "Quarantine", macs=["aaaa.aaaa.aa01"])]
+    r = run(ise, rows, tmp_path, monkeypatch)
+    assert r["targets"]["a"]["status"] == "already_applied"
+    assert ise_readonly.normalize_mac("AA-BB-CC-DD-EE-0F") == "aa:bb:cc:dd:ee:0f"
+
+
+def test_ise_rows_normalising_to_one_mac_raise(monkeypatch):
+    c = ise_readonly.ReadOnlyIseClient("https://x.invalid", "u", "p")
+    monkeypatch.setattr(c, "_list", lambda path: [{"macAddress": "AA:AA:AA:AA:AA:01", "policyName": "P"},
+                                                  {"macAddress": "aa-aa-aa-aa-aa-01", "policyName": "Q"}])
+    with pytest.raises(ise_readonly.IseUnreachable):
+        c.list_anc()
+
+
+def test_several_macs_in_one_field_are_all_kept(tmp_path):
+    p = write_export(tmp_path, [asset("multi", "Quarantine", macs=["aa:aa:aa:aa:aa:01\nbb:bb:bb:bb:bb:02, cc:cc:cc:cc:cc:03"])])
+    assert ise_compare.load_export(p)["multi"]["macs"] == {"aa:aa:aa:aa:aa:01", "bb:bb:bb:bb:bb:02", "cc:cc:cc:cc:cc:03"}
+
+
+def test_placeholder_macs_are_discarded(tmp_path):
+    p = write_export(tmp_path, [asset("x", "Quarantine", macs=["00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"])])
+    assert ise_compare.load_export(p)["x"]["macs"] == set()
+
+
+def test_collision_uses_winner_macs_and_reconciler_tiebreak(tmp_path):
+    a = asset("dup", "Quarantine", kind="workstation", macs=["aa:aa:aa:aa:aa:01"])
+    b = asset("dup", "Quarantine", kind="server", macs=["bb:bb:bb:bb:bb:02"])
+    a["dns_name"], b["dns_name"] = "dup.a.example", "dup.b.example"
+    hosts = ise_compare.load_export(write_export(tmp_path, [a, b]))
+    assert hosts["dup"]["macs"] == {"bb:bb:bb:bb:bb:02"}      # same (in_scope, dns_name) max as pipeline
+    assert hosts["dup"]["kind"] == "server" and hosts["dup"]["collision"] is True
+
+
+def test_unconfigured_tier_is_its_own_status(ise, tmp_path, monkeypatch):
+    export = write_export(tmp_path, [asset("s", "Quarantine", kind="server", macs=["aa:aa:aa:aa:aa:30"])])
+    c = client_for(ise, monkeypatch)
+    r = ise_compare.compare(ise_compare.load_export(export), c.list_anc(), c.list_policies(), {})
+    assert r["targets"]["s"]["status"] == "policy_not_configured"
+
+
+def test_client_refuses_http_unless_told(ise):
+    with pytest.raises(ValueError):
+        ise_readonly.ReadOnlyIseClient(ise.url, "reader", "pw")
+
+
+def test_malformed_answer_is_a_clean_failure(ise, tmp_path, monkeypatch, capsys):
+    export = write_export(tmp_path, [asset("a", "Quarantine", macs=["aa:aa:aa:aa:aa:01"])])
+    monkeypatch.setenv("ARMOR_ISE_PASSWORD", "pw")
+    monkeypatch.setattr(ise_readonly.ReadOnlyIseClient, "_get", lambda self, path: None)
+    code = ise_compare.main(["--export", str(export), "--ise-url", ise.url, "--ise-user", "reader",
+                             "--allow-insecure-http"])
+    assert code == 1 and "FAILED" in capsys.readouterr().err
+
+
+def test_tls_self_signed_refused_and_proxy_env_ignored(monkeypatch):
+    with FakeIse(tls=True) as f:
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+        c = ise_readonly.ReadOnlyIseClient(f.url, "reader", "pw", retries=0)
+        with pytest.raises(ise_readonly.IseUnreachable):
+            c.list_policies()
+
+
+def test_counts_only_text_has_no_names(ise, tmp_path, monkeypatch):
+    ise.state.anc["aa:aa:aa:aa:aa:01"] = "ARMOR_Q_WORKSTATION"
+    r = run(ise, [asset("secrethost", "Quarantine", macs=["aa:aa:aa:aa:aa:01"]),
+                  asset("othersecret", "Quarantine", macs=[])], tmp_path, monkeypatch)
+    assert "secret" not in ise_compare.render(r, True)
