@@ -275,15 +275,18 @@ confirm the region's repository IDs haven't changed.
 One plugin made at least `[quarantine].max_systems_per_plugin` hosts Quarantine-eligible, so the mass-action cap
 revoked eligibility for every host driven by it. Either no patch exists yet or the plugin is misreading devices:
 contact Tenable support. Hosts held only by that plugin leave Quarantine (they land in Pre-Quarantine). The run still
-exits 0 on its own.
+exits 0 on its own (except that a failed `x1_cap_tripped` audit write degrades the run, like any audit write).
 
 Where to see the effect: the `[X1 Cap Trips]` block of the execution report (per plugin: hosts over the limit,
-`released` from Quarantine this run, `waiting` still in a Quarantine group because they were offline or the removal
-failed; the header gives distinct-host totals, and a host capped by two plugins is counted under each), the
+`released` from Quarantine this run, `waiting` still in a Quarantine group because they were offline, the removal
+failed or it was not attempted; the header gives distinct-host totals, and a host capped by two plugins is counted under each), the
 `x1_cap_tripped` record in the audit log, and the WARNING `X1 cap effect for plugin`. If the log instead says
 `X1 cap trip tally failed`, only the tally broke (the AD actions were unaffected and the run is not degraded); the
 cap's per-host WARNING lines still show what it did. `utils/verify_audit_trail.py` does not count these lines as
 failures.
+
+The tally runs inside Phase 6's groups-configured branch. A region with no security groups configured still gets
+the ERROR line, but no `[X1 Cap Trips]` block, no `x1_cap_effect` WARNING and no audit record.
 
 ### `[Reconciliation]` shows fewer than 10/10
 

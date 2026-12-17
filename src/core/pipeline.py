@@ -172,7 +172,7 @@ class Pipeline:
 
         A host is attributed to a tripped plugin when it is a cap-only demotion (_cap_only_demotions) carrying an
         approved, capped finding of that plugin. Released = an executed Quarantine REMOVE this run; waiting = still in
-        a Quarantine group at the end of the run (offline or failed).
+        a Quarantine group at the end of the run (offline, failed or not attempted).
         """
         trips = getattr(self.engine, "x1_trips", None)
         if not isinstance(trips, (list, tuple)) or not trips:
@@ -196,7 +196,7 @@ class Pipeline:
             report.record_x1_trip(trip.plugin_id, trip.plugin_name, trip.count, trip.limit, released, waiting)
             logger.warning(
                 "X1 cap effect for plugin %s (%s): %d host(s) left Quarantine this run because of the cap, %d still in "
-                "a Quarantine group (offline or failed). [X1]",
+                "a Quarantine group (offline, failed or not attempted). [X1]",
                 trip.plugin_id, trip.plugin_name or "name unknown", released, waiting,
                 extra={"exemption_stage": "X1", "event": "x1_cap_effect", "plugin_id": trip.plugin_id,
                        "plugin_name": trip.plugin_name, "eligible_findings": trip.count, "max_limit": trip.limit,

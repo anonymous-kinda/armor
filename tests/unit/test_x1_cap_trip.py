@@ -195,3 +195,25 @@ def test_the_tally_is_given_the_phase_6_security_groups():
     src = inspect.getsource(Pipeline.execute)
     assert "_record_x1_trips_safely(report, region, security_groups)" in src
     assert "_record_x1_trips(report, region, self.config" not in src
+
+
+def test_released_and_waiting_are_attributed_per_plugin_from_report_actions(tmp_path):
+    """Review M: pins released/waiting off report.actions (record_action API), per plugin and in distinct totals."""
+    rel = _capped_host("rel", ["111"], in_group=None)            # executed Quarantine REMOVE, out of the group
+    off = _capped_host("off", ["111"])                           # SKIP_OFFLINE, still in a Quarantine group
+    fail = _capped_host("fail", ["111", "222"])                  # FAILED, still in a Quarantine group, two plugins
+    pre = _capped_host("pre", ["222"], in_group=None)            # only a Pre-Quarantine REMOVE: not a release
+    vip = _capped_host("vip", ["111"])                           # shielded: not a cap-only demotion, not counted
+    vip.is_vip = True
+    trips = [MagicMock(plugin_id="111", plugin_name="A", count=5, limit=3, hosts=[]),
+             MagicMock(plugin_id="222", plugin_name="B", count=5, limit=3, hosts=[])]
+    pipe = _pipe(tmp_path, [rel, off, fail, pre, vip], trips)
+    report = ExecutionReport("CON")
+    report.record_action("rel.corp.example.com", "REMOVE", "CON_Q_WS", "Executed")
+    report.record_action("off.corp.example.com", "SKIP_OFFLINE", "CON_Q_WS", "System Offline")
+    report.record_action("fail.corp.example.com", "FAILED", "CON_Q_WS", "AD Operation Unsuccessful")
+    report.record_action("pre.corp.example.com", "REMOVE", "CON_PQ_WS", "Executed")
+    pipe._record_x1_trips(report, "CON", Q_KEY_GROUPS)
+    per = {t["plugin_id"]: (t["released"], t["waiting"]) for t in report.x1_cap_trips}
+    assert per == {"111": (1, 2), "222": (0, 1)}
+    assert (report.x1_released_hosts, report.x1_waiting_hosts) == (1, 2)   # fail is in both plugins, counted once
