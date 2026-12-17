@@ -270,6 +270,21 @@ its repository, the check cannot run; it warns and continues.
 If asset counts dropped without a raise, check `count_funnel.py` for an unexplained residual, and
 confirm the region's repository IDs haven't changed.
 
+### The log says `X1 cap tripped for plugin`
+
+One plugin made at least `[quarantine].max_systems_per_plugin` hosts Quarantine-eligible, so the mass-action cap
+revoked eligibility for every host driven by it. Either no patch exists yet or the plugin is misreading devices:
+contact Tenable support. Hosts held only by that plugin leave Quarantine (they land in Pre-Quarantine). The run still
+exits 0 on its own.
+
+Where to see the effect: the `[X1 Cap Trips]` block of the execution report (per plugin: hosts over the limit,
+`released` from Quarantine this run, `waiting` still in a Quarantine group because they were offline or the removal
+failed; the header gives distinct-host totals, and a host capped by two plugins is counted under each), the
+`x1_cap_tripped` record in the audit log, and the WARNING `X1 cap effect for plugin`. If the log instead says
+`X1 cap trip tally failed`, only the tally broke (the AD actions were unaffected and the run is not degraded); the
+cap's per-host WARNING lines still show what it did. `utils/verify_audit_trail.py` does not count these lines as
+failures.
+
 ### `[Reconciliation]` shows fewer than 10/10
 
 A counter is wrong, not the quarantine decisions. The detail line names which identity failed and
