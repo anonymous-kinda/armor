@@ -4,10 +4,25 @@ lifecycle: the ADODB Connection/Recordset must be closed (releasing their
 live AD/LDAP session) before CoUninitialize() tears down the apartment,
 on every exit path - not just the success path.
 """
+import gc
+import logging
+import weakref
+
 import pytest
 from unittest.mock import MagicMock, Mock, patch
 
-from src.services.ldap_query_executor import LDAP_PAGE_SIZE, LdapQueryExecutor
+from src.services import ldap_query_executor as lqe
+from src.services.domain_controller import (
+    NoUsableDomainControllerError,
+    PinnedDomainController,
+)
+from src.services.ldap_query_executor import (
+    LDAP_PAGE_SIZE,
+    AdsiExtendedError,
+    LdapQueryExecutor,
+    escape_filter_value,
+    read_adsi_extended_error,
+)
 
 
 @pytest.fixture
@@ -279,3 +294,281 @@ class TestPagedSearch:
 
         assert executor.execute_query("(objectClass=computer)", ["name"]) == []
         mock_rs.Close.assert_called_once()
+
+
+DC_FQDN = "dc01.corp.example.com"
+DOMAIN_NC = "DC=corp,DC=example,DC=com"
+
+
+def pinned_dc(host=DC_FQDN, nc=DOMAIN_NC):
+    return PinnedDomainController(
+        dns_host_name=host, default_naming_context=nc,
+        is_read_only=False, source="configured", configured_as="dc01")
+
+
+def pinned_executor():
+    selector = MagicMock()
+    selector.select.return_value = pinned_dc()
+    return LdapQueryExecutor(dc_selector=selector), selector
+
+
+class TestAdsPath:
+    """adspath() is the one builder for every ADsPath in the services layer: a
+    raw f"LDAP://..." anywhere else is a serverless bind that can land on a
+    different DC than the one this run pinned."""
+
+    def test_unpinned_adspath_is_serverless(self):
+        assert LdapQueryExecutor().adspath("CN=G,DC=corp") == "LDAP://CN=G,DC=corp"
+
+    def test_pinned_adspath_is_server_qualified(self):
+        ex, _ = pinned_executor()
+        assert ex.adspath("CN=G,DC=corp") == f"LDAP://{DC_FQDN}/CN=G,DC=corp"
+
+    def test_slash_in_dn_escaped_in_adspath(self):
+        """A '/' in an RDN (e.g. CN=Dept/Finance) must be backslash-escaped or
+        ADSI reads the rest as a path segment."""
+        dn = "CN=Dept/Finance,DC=corp"
+        assert LdapQueryExecutor().adspath(dn) == "LDAP://CN=Dept\\/Finance,DC=corp"
+        ex, _ = pinned_executor()
+        assert ex.adspath(dn) == f"LDAP://{DC_FQDN}/CN=Dept\\/Finance,DC=corp"
+
+
+class TestDomainControllerSelection:
+    def test_pinned_adspath_and_query_base_are_server_qualified(self):
+        ex, _ = pinned_executor()
+        mock_conn, mock_cmd, mock_rs = MagicMock(), MagicMock(), MagicMock()
+        mock_rs.EOF = True
+        mock_cmd.Execute.return_value = (mock_rs, None)
+        with patch.object(lqe, "pythoncom", create=True), \
+                patch.object(lqe, "win32com", create=True) as mock_win32com:
+            mock_win32com.client.Dispatch.side_effect = lambda progid: {
+                "ADODB.Connection": mock_conn, "ADODB.Command": mock_cmd}[progid]
+
+            ex.execute_query("(objectClass=computer)", ["name"])
+
+        assert mock_cmd.CommandText.startswith(
+            "<LDAP://dc01.corp.example.com/DC=corp,DC=example,DC=com>;")
+
+    def test_selection_runs_once_even_after_query_failure(self):
+        ex, selector = pinned_executor()
+        with patch.object(lqe, "pythoncom", create=True), \
+                patch.object(lqe, "win32com", create=True) as mock_win32com:
+            mock_win32com.client.Dispatch.side_effect = RuntimeError("COM class not registered")
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="COM class not registered"):
+                    ex.execute_query("(objectClass=computer)", ["name"])
+
+        selector.select.assert_called_once_with(ex.read_root_dse)
+
+    def test_serverless_fallback_selection_is_also_cached(self):
+        """A selector that returns None (the serverless fallback) is a successful
+        selection: it must not be retried on every call."""
+        selector = MagicMock()
+        selector.select.return_value = None
+        ex = LdapQueryExecutor(dc_selector=selector)
+
+        assert ex.pinned_domain_controller() is None
+        assert ex.pinned_domain_controller() is None
+        assert ex.adspath("CN=G,DC=corp") == "LDAP://CN=G,DC=corp"
+        selector.select.assert_called_once()
+
+    def test_selection_failure_is_sticky_and_never_falls_back_to_serverless(self):
+        selector = MagicMock()
+        selector.select.side_effect = NoUsableDomainControllerError("none usable")
+        ex = LdapQueryExecutor(dc_selector=selector)
+
+        for _ in range(3):
+            with pytest.raises(NoUsableDomainControllerError):
+                ex.adspath("CN=G,DC=corp")
+
+        selector.select.assert_called_once()
+
+    def test_selection_error_propagates_without_com_init(self, caplog):
+        selector = MagicMock()
+        selector.select.side_effect = NoUsableDomainControllerError("none usable")
+        ex = LdapQueryExecutor(dc_selector=selector)
+
+        with patch.object(lqe, "pythoncom", create=True) as mock_pythoncom, \
+                patch.object(lqe, "win32com", create=True), \
+                caplog.at_level(logging.DEBUG):
+            with pytest.raises(NoUsableDomainControllerError):
+                ex.execute_query("(objectClass=computer)", ["name"])
+
+        mock_pythoncom.CoInitialize.assert_not_called()
+        mock_pythoncom.CoUninitialize.assert_not_called()
+        assert not [r for r in caplog.records if r.getMessage().startswith("AD query failed")]
+
+    def test_pinned_naming_context_needs_no_serverless_root_dse(self):
+        ex, _ = pinned_executor()
+        ex.read_root_dse = MagicMock()
+
+        assert ex.get_default_naming_context() == DOMAIN_NC
+        ex.read_root_dse.assert_not_called()
+
+    def test_unpinned_naming_context_read_once_via_root_dse(self):
+        ex = LdapQueryExecutor()
+        ex.read_root_dse = MagicMock(return_value={"defaultNamingContext": DOMAIN_NC})
+
+        assert ex.get_default_naming_context() == DOMAIN_NC
+        assert ex.get_default_naming_context() == DOMAIN_NC
+        ex.read_root_dse.assert_called_once_with(None)
+
+    def test_domain_controller_property_never_selects(self):
+        ex, selector = pinned_executor()
+
+        assert ex.domain_controller == ""
+        selector.select.assert_not_called()
+
+        ex.pinned_domain_controller()
+        assert ex.domain_controller == DC_FQDN
+
+    def test_no_selector_means_no_pinned_dc(self):
+        ex = LdapQueryExecutor()
+        assert ex.pinned_domain_controller() is None
+        assert ex.domain_controller == ""
+
+
+class TestReadRootDse:
+    @patch("src.services.ldap_query_executor.pythoncom", create=True)
+    @patch("src.services.ldap_query_executor.win32com", create=True)
+    def test_read_root_dse_uses_server_path_and_returns_plain_values(self, mock_win32com, mock_pythoncom):
+        root = MagicMock()
+        values = {"dnsHostName": "dc01.corp.example.com", "defaultNamingContext": DOMAIN_NC}
+        root.Get.side_effect = values.__getitem__
+        root.GetEx.return_value = ("1.2.3", "4.5.6")
+        mock_win32com.client.GetObject.return_value = root
+
+        ex = LdapQueryExecutor()
+        result = ex.read_root_dse("dc01")
+        serverless = ex.read_root_dse(None)
+
+        paths = [c.args[0] for c in mock_win32com.client.GetObject.call_args_list]
+        assert paths == ["LDAP://dc01/RootDSE", "LDAP://RootDSE"]
+        assert result == {
+            "dnsHostName": "dc01.corp.example.com",
+            "defaultNamingContext": DOMAIN_NC,
+            "supportedCapabilities": ["1.2.3", "4.5.6"],
+        }
+        assert serverless == result
+        root.GetEx.assert_called_with("supportedCapabilities")
+        assert mock_pythoncom.CoInitialize.call_count == 2
+        assert mock_pythoncom.CoUninitialize.call_count == 2
+
+    @patch("src.services.ldap_query_executor.pythoncom", create=True)
+    @patch("src.services.ldap_query_executor.win32com", create=True)
+    def test_unreadable_capabilities_become_none(self, mock_win32com, mock_pythoncom):
+        root = MagicMock()
+        root.Get.return_value = "x"
+        root.GetEx.side_effect = RuntimeError("attribute not found")
+        mock_win32com.client.GetObject.return_value = root
+
+        assert LdapQueryExecutor().read_root_dse(None)["supportedCapabilities"] is None
+
+    @patch("src.services.ldap_query_executor.pythoncom", create=True)
+    @patch("src.services.ldap_query_executor.win32com", create=True)
+    def test_unreadable_dns_host_name_is_empty_and_naming_context_still_discovered(
+            self, mock_win32com, mock_pythoncom):
+        # The serverless path only ever needed defaultNamingContext; reading
+        # dnsHostName for DC selection must not make that discovery fail.
+        root = MagicMock()
+
+        def get(attr):
+            if attr == "dnsHostName":
+                raise RuntimeError("attribute not found")
+            return DOMAIN_NC
+        root.Get.side_effect = get
+        root.GetEx.return_value = ()
+        mock_win32com.client.GetObject.return_value = root
+
+        ex = LdapQueryExecutor()
+        assert ex.read_root_dse(None)["dnsHostName"] == ""
+        assert ex.get_default_naming_context() == DOMAIN_NC
+
+    @patch("src.services.ldap_query_executor.pythoncom", create=True)
+    @patch("src.services.ldap_query_executor.win32com", create=True)
+    def test_none_dns_host_name_is_empty_not_the_string_none(self, mock_win32com, mock_pythoncom):
+        # str(None) == "None" would pin every action to a host called "None".
+        root = MagicMock()
+        root.Get.side_effect = lambda attr: None if attr == "dnsHostName" else DOMAIN_NC
+        root.GetEx.return_value = ()
+        mock_win32com.client.GetObject.return_value = root
+
+        assert LdapQueryExecutor().read_root_dse("dc01")["dnsHostName"] == ""
+
+    @patch("src.services.ldap_query_executor.pythoncom", create=True)
+    @patch("src.services.ldap_query_executor.win32com", create=True)
+    def test_read_root_dse_failure_propagates_and_uninitialises_com(self, mock_win32com, mock_pythoncom):
+        mock_win32com.client.GetObject.side_effect = RuntimeError("server not operational")
+
+        with pytest.raises(RuntimeError, match="server not operational"):
+            LdapQueryExecutor().read_root_dse("dc01")
+
+        mock_pythoncom.CoUninitialize.assert_called_once()
+
+    @patch("src.services.ldap_query_executor.win32com", create=True)
+    def test_read_root_dse_uses_server_path_and_releases_object_before_uninit(self, mock_win32com):
+        """COM lifecycle invariant: the RootDSE object must be unreferenced by
+        the time CoUninitialize() fires. Same weakref pattern as
+        test_ad_group_service.py."""
+
+        class _RootDse:
+            def Get(self, _name):
+                return "x"
+
+            def GetEx(self, _name):
+                return ["1.2.3"]
+
+        holder = {}
+
+        def make_root(_path):
+            root = _RootDse()
+            holder["ref"] = weakref.ref(root)
+            return root
+
+        mock_win32com.client.GetObject.side_effect = make_root
+        captured = {}
+
+        def on_uninit():
+            gc.collect()
+            captured["alive"] = holder["ref"]() is not None
+
+        ex = LdapQueryExecutor()
+        ex.init_com = MagicMock()
+        ex.uninit_com = MagicMock(side_effect=on_uninit)
+
+        ex.read_root_dse("dc01")
+
+        assert ex.uninit_com.called, "uninit_com never ran - test wired wrong"
+        assert captured["alive"] is False
+
+
+class TestEscapeFilterValue:
+    def test_escape_filter_value_rfc4515(self):
+        assert escape_filter_value("plain-host01") == "plain-host01"
+        assert escape_filter_value("a*b") == "a\\2ab"
+        assert escape_filter_value("(x)") == "\\28x\\29"
+        assert escape_filter_value("a\\b") == "a\\5cb"
+        assert escape_filter_value("a\x00b") == "a\\00b"
+
+    def test_backslash_escaped_first_so_escapes_are_not_double_escaped(self):
+        # If '*' were escaped before the backslash, the backslash it introduces
+        # would be escaped again.
+        assert escape_filter_value("*\\") == "\\2a\\5c"
+
+
+class TestReadAdsiExtendedError:
+    def test_read_adsi_extended_error_parses_tuple_and_swallows_failure(self):
+        fake = MagicMock()
+        text = "00000561: SvcErr: DSID-031A1254, problem 5003 (WILL_NOT_PERFORM), data 0"
+        fake.ADsGetLastError.return_value = (1, text, "LDAP Provider")
+        with patch.object(lqe, "_adsi", fake):
+            assert read_adsi_extended_error() == AdsiExtendedError(
+                code=1, text=text, provider="LDAP Provider")
+
+        fake.ADsGetLastError.side_effect = RuntimeError("no last error")
+        with patch.object(lqe, "_adsi", fake):
+            assert read_adsi_extended_error() is None
+
+    def test_read_adsi_extended_error_is_none_when_adsi_unavailable(self):
+        with patch.object(lqe, "_adsi", None):
+            assert read_adsi_extended_error() is None

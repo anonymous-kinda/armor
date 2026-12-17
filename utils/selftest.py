@@ -158,7 +158,7 @@ class StubAD:
         self._apply("add", computer_dn, group_dn)
         return True
 
-    def remove_from_group(self, computer_dn, group_dn):
+    def remove_from_group(self, computer_dn, group_dn, member_name=None):
         self.writes.append(("remove", computer_dn, group_dn))
         self._apply("remove", computer_dn, group_dn)
         return True
@@ -178,7 +178,7 @@ class StubTenable:
     def __init__(self, rows):
         self.rows = rows
 
-    def get_vulnerabilities(self, repository_id=None):
+    def get_vulnerabilities(self, repository_ids=None):
         from src.models.vuln_record import VulnRecord
         return [VulnRecord.from_dict(r) for r in self.rows]
 
@@ -329,7 +329,7 @@ def build_fixture(root: Path) -> StubAD:
                  audit=AuditLogger(config.audit_path("CON")),
                  circuit_breaker=CircuitBreaker(max_actions=50),
                  export_path=config.get_export_path("CON"),
-                 repository_id="2", region="CON").execute("CON")
+                 repository_ids=["2"], region="CON").execute("CON")
     finally:
         network_utils.is_system_online = original
 

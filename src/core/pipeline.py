@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 from dataclasses import dataclass
 
@@ -256,7 +257,7 @@ class Pipeline:
         audit: AuditLogger,
         circuit_breaker: CircuitBreaker,
         export_path: Path,
-        repository_id: str,
+        repository_ids: List[str],
         region: str
     ):
         self.config = config
@@ -266,7 +267,7 @@ class Pipeline:
         self.audit = audit
         self.circuit_breaker = circuit_breaker
         self.export_path = export_path
-        self.repository_id = repository_id
+        self.repository_ids = repository_ids
         self.region = region
 
         # Initialize ETP Manager
@@ -285,7 +286,10 @@ class Pipeline:
         # Virtual-host pattern comes from config so it can be tuned without a
         # code change (see settings.toml's tuning note). Already compiled and
         # validated by ConfigProvider.load().
-        self.repo = AssetInventory(config.get_virtual_host_pattern())
+        self.repo = AssetInventory(
+            config.get_virtual_host_pattern(),
+            supersede_stale_agents=config.get_supersede_stale_agents() is True,
+        )
 
     def execute(self, region: Optional[str] = None) -> PipelineResult:
         """
@@ -341,7 +345,7 @@ class Pipeline:
             # 1. Build View of World (Stateless)
             with phase("Phase 1: Build Inventory"):
                 logger.info("Fetching Data and Building Inventory")
-                vulns = self.tenable.get_vulnerabilities(self.repository_id)
+                vulns = self.tenable.get_vulnerabilities(self.repository_ids)
                 self.repo.build_inventory(vulns)
 
                 # Findings that never became part of the inventory at all - no
@@ -361,6 +365,10 @@ class Pipeline:
                     in_inventory=in_inventory,
                     assets=len(self.repo.assets),
                     duplicates_collapsed=self.repo.duplicates_collapsed,
+                    superseded_findings=self.repo.superseded_findings,
+                    superseded_assets=self.repo.superseded_assets,
+                    would_supersede_assets=self.repo.would_supersede_assets,
+                    would_supersede_findings=self.repo.would_supersede_findings,
                 )
 
                 logger.debug(f"Inventory Summary: Total Assets={len(self.repo.assets)}, Total Vulnerabilities={len(vulns)}")
@@ -594,6 +602,17 @@ class Pipeline:
                         ("PRE_QUARANTINE", "REMOVE"): "released_pre_q",
                     }
 
+                    # Every REMOVE planned for each host, counted from the whole
+                    # plan including those dropped below for missing group config:
+                    # a dropped REMOVE never ran, so the host is still in that
+                    # group and must still hold back the purge. A host can have
+                    # several REMOVEs per run (one per roster group that holds it,
+                    # across tiers too), so "its REMOVE succeeded" has no single answer.
+                    planned_removes = Counter(
+                        item.dns_name for item in plan.all_actions() if item.action == "REMOVE"
+                    )
+                    completed_removes: Counter = Counter()
+
                     # Resolve every action's target identity up front (cheap for
                     # in-scan assets; a cache-hit AD lookup for ghost hosts - see
                     # ADComputerDirectory's cache), so the online-status check
@@ -662,7 +681,6 @@ class Pipeline:
                         if _asset is not None and _real_dns in online_status:
                             _asset.is_online = online_status[_real_dns]
 
-                    released_hosts = []
                     for item, target, real_dns_name in resolved_actions:
                         audit_ref = audit_refs[(item.group_type, item.action)]
 
@@ -690,6 +708,7 @@ class Pipeline:
                             require_online=item.require_online,
                             online_override=online_status.get(real_dns_name),
                             disposition_note=disposition_note,
+                            member_name=item.dns_name,
                         )
                         # What was attempted and what became of it, on the
                         # host's own record. "SKIPPED_OFFLINE" is inferred
@@ -730,25 +749,44 @@ class Pipeline:
                         if success:
                             actions_taken += 1
                             if item.action == "REMOVE":
-                                if final_phase == LifecyclePhase.COMPLIANT:
-                                    # CLEANUP: clear all persisted state for this host - covers
-                                    # ghost hosts too, which have no AssetRecord.vulnerabilities
-                                    # to loop over. Deferred to a single batched call below
-                                    # rather than a full state-file read-modify-write per host.
-                                    self.approvals.remove_all_for_host(real_dns_name)
-                                    released_hosts.append(real_dns_name)
-                                else:
+                                completed_removes[item.dns_name] += 1
+                                if final_phase != LifecyclePhase.COMPLIANT:
                                     logger.debug(
                                         "Host %s removed from %s but target phase is %s this run "
                                         "(moving tiers, not leaving) - preserving approvals/snapshot",
                                         real_dns_name, item.group_name, final_phase.name,
                                     )
 
+                    # PURGE GATE. A host is released, and its approvals and snapshot
+                    # rows purged, only when EVERY removal planned for it completed
+                    # AND its target this run is COMPLIANT (ghost hosts have no
+                    # target, which reads as COMPLIANT). Gating per REMOVE would
+                    # strip the approvals of a host still in a Quarantine group:
+                    # Pre-Quarantine removals run first and are not online-gated, so
+                    # one could succeed and purge before the same host's Quarantine
+                    # REMOVE is skipped as offline (S-02). It also purges a host
+                    # with two REMOVEs once, not twice. Keyed on the reconciler join
+                    # key, the form approvals were stored under (both stores match
+                    # on short_name()).
+                    released_hosts = sorted(
+                        host for host, planned in planned_removes.items()
+                        if completed_removes.get(host, 0) == planned
+                        and target_phases.get(host, LifecyclePhase.COMPLIANT) == LifecyclePhase.COMPLIANT
+                    )
+                    for host in released_hosts:
+                        self.approvals.remove_all_for_host(host)
+
                     if released_hosts:
                         logger.debug("Purging persisted approval/snapshot state for %d released host(s): %s",
                                       len(released_hosts), released_hosts)
                         self.approvals.save()
                         self.snapshot_manager.remove_all_for_hosts(released_hosts)
+
+                # Which domain controller the run's AD writes went through. A
+                # test double answers with a bare mock, never a string, and an
+                # unpinned (serverless) service answers "" - both read as "none".
+                dc = getattr(self.ad, "domain_controller", "")
+                report.domain_controller = dc if isinstance(dc, str) else ""
 
                 logger.info(f"Execution complete. {actions_taken} actions logged to audit.")
 
@@ -821,6 +859,8 @@ class Pipeline:
                         "actions_attempted": len(report.actions),
                         "actions_failed": report.failed_action_count,
                         "actions_skipped_offline": report.skipped_offline_count,
+                        "actions_already_absent": report.already_absent_count,
+                        "domain_controller": report.domain_controller,
                         "actions_planned": report.planned_action_count,
                         "actions_dropped_no_group": report.dropped_action_count,
                         "report_text": report_summary,

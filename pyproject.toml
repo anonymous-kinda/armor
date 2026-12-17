@@ -36,7 +36,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.pytest.ini_options]
 minversion = "6.0"
-addopts = "-ra -q -m 'not live_ad'"
+addopts = "-ra -q -m 'not live_ad and not scenario'"
 testpaths = [
     "tests",
 ]
@@ -45,4 +45,5 @@ python_classes = ["Test*"]
 python_functions = ["test_*"]
 markers = [
     "live_ad: marks tests as requiring live AD connection (skipped by default)",
+    "scenario: end-to-end sandbox scenarios against fake AD and fake Tenable (tests/scenarios); run with -m scenario",
 ]

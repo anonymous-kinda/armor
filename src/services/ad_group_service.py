@@ -9,39 +9,79 @@ constructed and used entirely on its own, e.g.:
     executor = LdapQueryExecutor()
     groups = ADGroupService(executor)
     groups.add_to_group(computer_dn, group_dn)
+
+Every ADsPath comes from the executor (LdapQueryExecutor.adspath), so when the
+executor is pinned to a domain controller the writes land on the same DC every
+read in the run used. A removal that AD answers with a "not a member" code is
+never taken at its word: it is verified by name on that DC, and the answer is a
+RemoveResult rather than a bool.
 """
 import logging
-from typing import Dict, List, Optional
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import win32com.client
 except ImportError:
     pass
 
-from src.services.ldap_query_executor import LdapQueryExecutor
+from src.models.group_membership import (
+    RemoveOutcome,
+    RemoveResult,
+    REMOVE_FAILURE_AD_ERROR,
+    REMOVE_FAILURE_IDENTITY_MISMATCH,
+    REMOVE_FAILURE_MISSING_DN,
+    REMOVE_FAILURE_NESTED_MEMBERSHIP,
+    REMOVE_FAILURE_STILL_MEMBER,
+    REMOVE_FAILURE_VERIFICATION_FAILED,
+)
+from src.services.ldap_query_executor import (
+    AdsiExtendedError,
+    LdapQueryExecutor,
+    escape_filter_value,
+    read_adsi_extended_error,
+)
 
 logger = logging.getLogger(__name__)
 
 # ADSI/COM HRESULTs that mean "the change you asked for was already true".
-# IADsGroup::Add on a computer that is already in the group, and Remove on one
-# that isn't in it, both leave AD in exactly the state the caller wanted - so
-# they are logged and reported as success rather than as failed actions the
-# pipeline would then re-plan on every subsequent run. Which of the equivalent
-# Win32 codes ADSI picks depends on the object/provider path taken, so match
-# any of them (HRESULT = 0x80070000 | win32 error code).
+# IADsGroup::Add on a computer that is already in the group leaves AD in exactly
+# the state the caller wanted, so it is logged and reported as success rather than
+# as a failed action the pipeline would then re-plan on every subsequent run.
+# Which of the equivalent Win32 codes ADSI picks depends on the object/provider
+# path taken, so match any of them (HRESULT = 0x80070000 | win32 error code).
 _ERROR_OBJECT_ALREADY_EXISTS = 0x80071392  # 5010 - what an add of an existing member raises in practice
 _ERROR_MEMBER_IN_GROUP = 0x80070528        # 1320
 _ERROR_MEMBER_IN_ALIAS = 0x80070562        # 1378
-_ERROR_MEMBER_NOT_IN_GROUP = 0x80070529    # 1321
-_ERROR_MEMBER_NOT_IN_ALIAS = 0x80070561    # 1377
-_ERROR_NO_SUCH_MEMBER = 0x8007056B         # 1387
 
 _ADD_ALREADY_DONE_CODES = frozenset(
     (_ERROR_OBJECT_ALREADY_EXISTS, _ERROR_MEMBER_IN_GROUP, _ERROR_MEMBER_IN_ALIAS)
 )
-_REMOVE_ALREADY_DONE_CODES = frozenset(
-    (_ERROR_MEMBER_NOT_IN_GROUP, _ERROR_MEMBER_NOT_IN_ALIAS, _ERROR_NO_SUCH_MEMBER)
+
+# The remove side is NOT symmetric with the add side: these codes only MAY mean
+# "not a member", so a removal that raises one is always verified on the pinned
+# DC and never trusted.
+#   0x80072035 is LDAP 53 (unwillingToPerform). Through ADSI's LDAP provider it is
+#   what IADsGroup.Remove returns for a DN that is not a direct member on the DC
+#   that took the write - ADsGetLastError reads "00000561: SvcErr ... problem 5003
+#   (WILL_NOT_PERFORM)", 0x561 being ERROR_MEMBER_NOT_IN_ALIAS - the twin of the
+#   add side's 0x80071392. But it is a GENERIC code (a real policy refusal looks
+#   the same), which is exactly why it cannot be believed on its own.
+#   The three NetAPI codes are what older providers returned; same treatment.
+_LDAP_UNWILLING_TO_PERFORM = 0x80072035
+_ERROR_MEMBER_NOT_IN_GROUP = 0x80070529    # 1321
+_ERROR_MEMBER_NOT_IN_ALIAS = 0x80070561    # 1377
+_ERROR_NO_SUCH_MEMBER = 0x8007056B         # 1387
+
+_REMOVE_NOT_A_MEMBER_CODES = frozenset(
+    (_LDAP_UNWILLING_TO_PERFORM, _ERROR_MEMBER_NOT_IN_GROUP,
+     _ERROR_MEMBER_NOT_IN_ALIAS, _ERROR_NO_SUCH_MEMBER)
 )
+
+# LDAP_MATCHING_RULE_IN_CHAIN: memberOf walked recursively through nested groups.
+_IN_CHAIN = "1.2.840.113556.1.4.1941"
+
+_ADSI_METHOD = {"add": "Add", "remove": "Remove"}
 
 
 def _com_error_code(exc: Exception) -> Optional[int]:
@@ -72,6 +112,40 @@ def _com_code_str(exc: Exception) -> str:
     """Human-readable HRESULT for log lines ('0x80071392', or '<non-COM>')."""
     code = _com_error_code(exc)
     return f"0x{code:08X}" if code is not None else "<non-COM>"
+
+
+def _rdn_value(dn: str) -> str:
+    r"""Value of a DN's first RDN, honouring backslash escapes ("CN=a\,b,OU=x" -> "a,b")."""
+    value: List[str] = []
+    seen_equals = False
+    i = 0
+    while i < len(dn):
+        char = dn[i]
+        if char == "\\" and i + 1 < len(dn):
+            pair = dn[i + 1:i + 3]
+            if len(pair) == 2 and all(c in "0123456789abcdefABCDEF" for c in pair):
+                escaped, i = chr(int(pair, 16)), i + 3
+            else:
+                escaped, i = dn[i + 1], i + 2
+            if seen_equals:
+                value.append(escaped)
+            continue
+        if char == ",":
+            break
+        if seen_equals:
+            value.append(char)
+        elif char == "=":
+            seen_equals = True
+        i += 1
+    return "".join(value)
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    """What one IADsGroup Add/Remove did. error is None on success."""
+    error: Optional[Exception]
+    code: Optional[int]
+    extended: Optional[AdsiExtendedError]
 
 
 class ADGroupService:
@@ -115,8 +189,7 @@ class ADGroupService:
             group_dn = results[0].get('distinguishedName', '')
 
             # Now query for all computers that are members (recursive via LDAP_MATCHING_RULE_IN_CHAIN)
-            # OID 1.2.840.113556.1.4.1941 = LDAP_MATCHING_RULE_IN_CHAIN (recursive)
-            member_filter = f"(&(objectClass=computer)(memberOf:1.2.840.113556.1.4.1941:={group_dn}))"
+            member_filter = f"(&(objectClass=computer)(memberOf:{_IN_CHAIN}:={group_dn}))"
 
             member_results = self._executor.execute_query(member_filter, ['name'])
 
@@ -182,79 +255,123 @@ class ADGroupService:
             group_dn: Distinguished name of the group
 
         Returns:
-            True if successful, False otherwise
+            True if successful (including already a member), False otherwise
         """
+        fields = self._log_fields("add", computer_dn, group_dn)
         if not computer_dn or not group_dn:
-            logger.error('Computer DN and Group DN are required')
+            logger.error("Computer DN and Group DN are required", extra=fields)
             return False
 
-        logger.info("Adding computer %s to group %s", computer_dn, group_dn)
+        logger.info("Adding computer to group", extra=fields)
 
-        self._executor.init_com()
-        group = None
-        try:
-            group = win32com.client.GetObject(f"LDAP://{group_dn}")
-            group.Add(f"LDAP://{computer_dn}")
+        attempt = self._modify_membership("add", computer_dn, group_dn)
+        fields = self._log_fields("add", computer_dn, group_dn)  # the DC is pinned by now
 
+        if attempt.error is None:
             self._invalidate_cache_for_group(group_dn)
-
-            logger.info("Successfully added %s to group %s", computer_dn, group_dn)
+            logger.info("Successfully added computer to group", extra=fields)
             return True
 
-        except Exception as e:
-            if _com_error_code(e) in _ADD_ALREADY_DONE_CODES:
-                logger.warning("Computer %s is already a member of group %s - treating as success",
-                               computer_dn, group_dn)
-                self._invalidate_cache_for_group(group_dn)
-                return True
-            logger.error("Failed to add computer %s to group %s: %s (%s)",
-                         computer_dn, group_dn, str(e), _com_code_str(e), exc_info=True)
-            return False
-        finally:
-            # Drop this thread's reference to the ADSI group object before
-            # CoUninitialize() below - see LdapQueryExecutor.execute_query
-            # for why leaving a local COM reference outstanding across
-            # CoUninitialize is the pattern behind these COM issues.
-            group = None
-            self._executor.uninit_com()
+        diagnosis = self._diagnosis(attempt)
+        if attempt.code in _ADD_ALREADY_DONE_CODES:
+            logger.warning("Computer is already a member of group - treating as success",
+                           extra={**fields, **diagnosis})
+            self._invalidate_cache_for_group(group_dn)
+            return True
 
-    def remove_from_group(self, computer_dn: str, group_dn: str) -> bool:
+        logger.error("Failed to add computer to group", extra={**fields, **diagnosis},
+                     exc_info=attempt.error)
+        return False
+
+    def remove_from_group(self, computer_dn: str, group_dn: str,
+                          member_name: Optional[str] = None) -> RemoveResult:
         """
         Remove a computer from a security group.
+
+        A "not a member" answer from AD is not believed: it is checked on the
+        pinned DC by name, and only a verified absence is success.
 
         Args:
             computer_dn: Distinguished name of the computer
             group_dn: Distinguished name of the group
+            member_name: The reconciler's join key for the host, used for the
+                verification query; defaults to the DN's own first RDN value
 
         Returns:
-            True if successful, False otherwise
+            RemoveResult - REMOVED, ALREADY_ABSENT (verified), or a falsy FAILED
+            carrying why and what the DC said
         """
+        fields = self._log_fields("remove", computer_dn, group_dn)
         if not computer_dn or not group_dn:
-            logger.error('Computer DN and Group DN are required')
-            return False
+            logger.error("Computer DN and Group DN are required", extra=fields)
+            return RemoveResult(RemoveOutcome.FAILED, failure_reason=REMOVE_FAILURE_MISSING_DN)
 
-        logger.info("Removing computer %s from group %s", computer_dn, group_dn)
+        logger.info("Removing computer from group", extra=fields)
+
+        attempt = self._modify_membership("remove", computer_dn, group_dn)
+        fields = self._log_fields("remove", computer_dn, group_dn)  # the DC is pinned by now
+        dc = fields["domain_controller"]
+
+        if attempt.error is None:
+            self._invalidate_cache_for_group(group_dn)
+            logger.info("Successfully removed computer from group", extra=fields)
+            return RemoveResult(RemoveOutcome.REMOVED, domain_controller=dc)
+
+        diagnosis = self._diagnosis(attempt)
+        result_fields = dict(
+            domain_controller=dc,
+            hresult=diagnosis["hresult"],
+            extended_error=diagnosis["extended_error"],
+            extended_error_code=diagnosis["extended_error_code"],
+        )
+        failure_reason = REMOVE_FAILURE_AD_ERROR
+        member_dns: Tuple[str, ...] = ()
+        verification_error = ""
+        name = member_name or _rdn_value(computer_dn)
+
+        if attempt.code in _REMOVE_NOT_A_MEMBER_CODES:
+            # Outside the COM window above: the verification is a query of its own.
+            try:
+                failure_reason, member_dns = self._verify_not_member(computer_dn, group_dn, name)
+            except Exception as verify_exc:
+                # "Couldn't ask" is never "not a member".
+                failure_reason = REMOVE_FAILURE_VERIFICATION_FAILED
+                verification_error = str(verify_exc)
+            if not failure_reason:
+                self._invalidate_cache_for_group(group_dn)
+                logger.warning("Computer is not a member of group (verified) - treating as success",
+                               extra={**fields, **diagnosis, "member_name": name})
+                return RemoveResult(RemoveOutcome.ALREADY_ABSENT, **result_fields)
+
+        logger.error("Failed to remove computer from group",
+                     extra={**fields, **diagnosis, "member_name": name,
+                            "failure_reason": failure_reason, "member_dns": list(member_dns),
+                            "verification_error": verification_error},
+                     exc_info=attempt.error)
+        return RemoveResult(RemoveOutcome.FAILED, failure_reason=failure_reason,
+                            member_dns=member_dns, **result_fields)
+
+    def _modify_membership(self, operation: str, computer_dn: str, group_dn: str) -> _Attempt:
+        """
+        Run one IADsGroup Add/Remove inside its own COM window.
+
+        Both ADsPaths come from the executor, and are built before COM starts and
+        outside the try: a domain-controller selection error is sticky and must
+        propagate as itself, not be absorbed as one more failed write.
+        """
+        group_path = self._executor.adspath(group_dn)
+        member_path = self._executor.adspath(computer_dn)
 
         self._executor.init_com()
         group = None
         try:
-            group = win32com.client.GetObject(f"LDAP://{group_dn}")
-            group.Remove(f"LDAP://{computer_dn}")
-
-            self._invalidate_cache_for_group(group_dn)
-
-            logger.info("Successfully removed %s from group %s", computer_dn, group_dn)
-            return True
-
+            group = win32com.client.GetObject(group_path)
+            getattr(group, _ADSI_METHOD[operation])(member_path)
+            return _Attempt(None, None, None)
         except Exception as e:
-            if _com_error_code(e) in _REMOVE_ALREADY_DONE_CODES:
-                logger.warning("Computer %s is not a member of group %s - treating as success",
-                               computer_dn, group_dn)
-                self._invalidate_cache_for_group(group_dn)
-                return True
-            logger.error("Failed to remove computer %s from group %s: %s (%s)",
-                         computer_dn, group_dn, str(e), _com_code_str(e), exc_info=True)
-            return False
+            # ADsGetLastError is per-thread state: nothing may run before this.
+            extended = read_adsi_extended_error()
+            return _Attempt(e, _com_error_code(e), extended)
         finally:
             # Drop this thread's reference to the ADSI group object before
             # CoUninitialize() below - see LdapQueryExecutor.execute_query
@@ -262,6 +379,60 @@ class ADGroupService:
             # CoUninitialize is the pattern behind these COM issues.
             group = None
             self._executor.uninit_com()
+
+    def _verify_not_member(self, computer_dn: str, group_dn: str, name: str) -> Tuple[str, Tuple[str, ...]]:
+        """
+        Ask the DC (the pinned one - every query goes through the executor) whether
+        the host is really not in the group. Returns ("", ()) when it is not;
+        otherwise a REMOVE_FAILURE_* reason and the DNs found. Raises if a query
+        fails: the caller must treat that as "unknown", never "absent".
+
+        The question is asked by NAME as well as by DN. A DN-only check would say
+        "absent" for every run in which the removal hit a differently-placed object
+        with the same name, while the real member stays in the group.
+        """
+        identity = (f"(|(name={escape_filter_value(name)})"
+                    f"(distinguishedName={escape_filter_value(computer_dn)}))")
+        group_value = escape_filter_value(group_dn)
+        direct = self._member_dns(f"(&(objectClass=computer){identity}(memberOf={group_value}))")
+        if direct:
+            if any(dn.lower() == computer_dn.lower() for dn in direct):
+                return REMOVE_FAILURE_STILL_MEMBER, ()
+            return REMOVE_FAILURE_IDENTITY_MISMATCH, direct
+        nested = self._member_dns(
+            f"(&(objectClass=computer){identity}(memberOf:{_IN_CHAIN}:={group_value}))")
+        if nested:
+            return REMOVE_FAILURE_NESTED_MEMBERSHIP, nested
+        return "", ()
+
+    def _member_dns(self, ldap_filter: str) -> Tuple[str, ...]:
+        rows = self._executor.execute_query(ldap_filter, ['distinguishedName'])
+        dns = tuple(r.get("distinguishedName") for r in rows)
+        if not all(dns):
+            # A matching row the DC returned without a DN is an answer we can't
+            # read - dropping it would turn "a member exists" into "absent".
+            raise ValueError("verification row without distinguishedName")
+        return dns
+
+    def _log_fields(self, operation: str, computer_dn: str, group_dn: str) -> Dict[str, Any]:
+        return {
+            "operation": operation,
+            "computer_dn": computer_dn,
+            "group_dn": group_dn,
+            "domain_controller": self._executor.domain_controller,
+        }
+
+    @staticmethod
+    def _diagnosis(attempt: _Attempt) -> Dict[str, Any]:
+        """The failure's identifying fields, for log extras and RemoveResult."""
+        extended = attempt.extended
+        return {
+            "hresult": _com_code_str(attempt.error) if attempt.error else "",
+            "error": str(attempt.error),
+            "extended_error": extended.text if extended else "",
+            "extended_error_code": extended.code if extended else None,
+            "adsi_provider": extended.provider if extended else "",
+        }
 
     def _invalidate_cache_for_group(self, group_dn: str) -> None:
         for key in list(self._group_membership_cache.keys()):

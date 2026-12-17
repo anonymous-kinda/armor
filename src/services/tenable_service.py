@@ -1,7 +1,8 @@
 import logging
 import time
 import concurrent.futures
-from typing import List
+from collections import Counter
+from typing import Dict, List, Sequence
 from tenable.sc import TenableSC
 from src.models.vuln_record import VulnRecord
 from src.utils.run_status import get_run_status, CATEGORY_TENABLE_PARSE, CATEGORY_TENABLE_FETCH
@@ -53,6 +54,51 @@ def _describe_item(item) -> str:
         return f"<non-dict record: {type(item).__name__}>"
     host = item.get('dnsName') or item.get('ip') or '?'
     return f"plugin {item.get('pluginID', '?')} on {host}"
+
+
+def _require_every_repository_answered(
+    repository_ids: Sequence[str], records: List[VulnRecord]
+) -> Dict[str, int]:
+    """
+    Raise if a configured repository contributed no usable findings; return the
+    per-repository record counts.
+
+    Several repositories go to Tenable.sc as one query, so a repository that
+    returns nothing does not fail the fetch - the others still fill the page
+    and totalRecords still matches. That is the dangerous case: a remote
+    repository whose sync broke, or whose access was revoked, "successfully"
+    returns no findings, and every host ONLY that repository reports then looks
+    remediated and is released from quarantine. A degraded answer that cannot be
+    told apart from a legitimate one is CLAUDE.md's raise case. The same
+    reasoning covers a repository whose findings all failed to parse (they are
+    gone from the inventory just the same) and a fetch that returned nothing at
+    all, which for a single repository used to flow on as an empty inventory.
+
+    The counts come from VulnRecord.repository_id, the one place that field is
+    parsed. If findings arrived but NONE names its repository the payload simply
+    does not carry the field, so there is nothing to verify against and refusing
+    would turn a harmless upstream change into an outage; the run continues as
+    it did before this check existed, with a warning.
+    """
+    counts = Counter(record.repository_id for record in records if record.repository_id)
+    if not counts and records:
+        logger.warning(
+            "Tenable findings name no repository - cannot verify every repository answered",
+            extra={"repository_ids": list(repository_ids), "fetched_records": len(records)},
+        )
+        return {}
+
+    silent = [repository_id for repository_id in repository_ids if not counts.get(repository_id)]
+    if silent:
+        answered = ", ".join(repo for repo in repository_ids if counts.get(repo)) or "none"
+        raise RuntimeError(
+            f"Tenable.sc returned no usable findings for repository {', '.join(silent)} "
+            f"(answered: {answered}). Refusing to continue: every host that only "
+            f"{'that repository' if len(silent) == 1 else 'those repositories'} reports "
+            f"would be read as remediated and released from quarantine. If it is "
+            f"intentionally empty, remove it from repository_id in settings.toml."
+        )
+    return dict(counts)
 
 
 def _fetch_page(sc: TenableSC, query_filters: list, offset: int, limit: int) -> dict:
@@ -107,9 +153,16 @@ class TenableService:
         self.secret_key = secret_key
         self.sc = TenableSC(url, access_key=access_key, secret_key=secret_key)
 
-    def get_vulnerabilities(self, repository_id: str) -> List[VulnRecord]:
+    def get_vulnerabilities(self, repository_ids: Sequence[str]) -> List[VulnRecord]:
         """
-        Fetch all vulnerabilities for a repository from Tenable.sc.
+        Fetch all vulnerabilities for one or more repositories from Tenable.sc.
+
+        Every repository goes into ONE filter, so the paging, totalRecords and
+        short-fetch checks below cover the combined result unchanged. (Not one
+        filter per repository: Tenable.sc, via pyTenable, keeps a single filter
+        per name and a second ('repository', ...) tuple silently replaces the
+        first.) A repository that comes back empty raises - see
+        _require_every_repository_answered.
 
         The first page (offset=0) carries totalRecords alongside its results,
         so every remaining page's offset is known up front and those pages
@@ -121,12 +174,23 @@ class TenableService:
         guessing a total.
 
         Args:
-            repository_id: ID of the repository to query.
+            repository_ids: IDs of the repositories to query, as a list.
         """
-        logger.info(f"Fetching vulnerabilities for repo {repository_id}...")
+        # A bare string would iterate into characters - "29" becoming the
+        # repositories "2" and "9" - and fetch plausible-looking wrong data, so
+        # a caller still passing the old single id fails loudly instead.
+        if isinstance(repository_ids, str):
+            raise TypeError(
+                f"repository_ids must be a list of repository ids, not the string {repository_ids!r}"
+            )
+        repository_ids = list(repository_ids)
+        if not repository_ids:
+            raise ValueError("get_vulnerabilities needs at least one repository id")
+
+        logger.info("Fetching vulnerabilities", extra={"repository_ids": repository_ids})
 
         query_filters = [
-            ('repository', '=', [{'id': repository_id}]),
+            ('repository', '=', [{'id': repository_id} for repository_id in repository_ids]),
             ('severity', '=', '1,2,3,4')
         ]
 
@@ -245,6 +309,12 @@ class TenableService:
                     "; ".join(parse_failures[:MAX_LOGGED_PARSE_FAILURES]),
                     extra={"dropped_records": len(parse_failures), "fetched_records": len(raw_items)},
                 )
+
+            records_by_repository = _require_every_repository_answered(repository_ids, records)
+            logger.info(
+                "Records fetched per repository",
+                extra={"records_by_repository": records_by_repository, "repository_ids": repository_ids},
+            )
 
             elapsed = time.perf_counter() - start_time
             logger.info(f"Successfully fetched {len(records)} records in {elapsed:.2f}s")

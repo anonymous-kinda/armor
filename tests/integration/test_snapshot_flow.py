@@ -66,7 +66,7 @@ pre_q_workstation = "PRE_Q_WS"
             audit=self.audit_mock,
             circuit_breaker=self.cb_mock,
             export_path=self.config_mock.get_export_path("CON"),
-            repository_id="1",
+            repository_ids=["1"],
             region="CON"
         )
 

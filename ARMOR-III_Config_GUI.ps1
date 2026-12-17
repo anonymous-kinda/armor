@@ -1057,8 +1057,8 @@ function Save-StateFromUI {
             Show-ErrorBox "$r Tenable URL must start with http:// or https:// (got '$url')." "Validation Error"
             return $false
         }
-        if ($repo -ne "" -and $repo -notmatch '^\d+$') {
-            Show-ErrorBox "$r repository ID must be numeric (got '$repo')." "Validation Error"
+        if ($repo -ne "" -and $repo -notmatch '^\s*\d+(\s*,\s*\d+)*\s*$') {
+            Show-ErrorBox "$r repository ID must be a number, or numbers separated by commas such as 2, 9 (got '$repo')." "Validation Error"
             return $false
         }
         $groups = @{}
@@ -1102,7 +1102,7 @@ function Save-StateFromUI {
     $c = Set-TomlValue -Content $c -Section "quarantine.exemptions" -Key "vip_types"       -Literal (Format-TomlArray $vipTypes)
 
     foreach ($r in $global:REGIONS) {
-        # repository_id stays a quoted string - ConfigProvider.get_repository_id() hands it
+        # repository_id stays a quoted string - ConfigProvider.get_repository_ids() hands it
         # straight to the Tenable client, which expects the string form it has today.
         $c = Set-TomlValue -Content $c -Section "regions.$r" -Key "tenable_url"   -Literal (Format-TomlString $regionValues[$r].Url)
         $c = Set-TomlValue -Content $c -Section "regions.$r" -Key "repository_id" -Literal (Format-TomlString $regionValues[$r].Repo)

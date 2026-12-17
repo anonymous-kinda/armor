@@ -26,6 +26,9 @@ class ActionRecord:
     group_name: str
     reason: str
     timestamp: datetime = field(default_factory=datetime.now)
+    # A REMOVE that AD verified was already absent (see QuarantineActionExecutor);
+    # a subset of executed actions, action_type stays "REMOVE".
+    already_absent: bool = False
 
 class ExecutionReport:
     def __init__(self, region: str, display_utc_offset_hours: int = 0):
@@ -33,6 +36,7 @@ class ExecutionReport:
         self.timestamp = datetime.now(timezone.utc)
         self._display_utc_offset_hours = display_utc_offset_hours
         self.actions: List[ActionRecord] = []
+        self.domain_controller: str = ""  # DC the run was pinned to; "" = serverless
         self.initial_states: Dict[str, List[str]] = {}  # dns_name -> [groups]
         
         # Tracking lists for final report
@@ -188,6 +192,10 @@ class ExecutionReport:
         # treating it as an unexplained residual would make every duplicate look
         # like a silently lost finding.
         self.duplicates_collapsed: int = 0
+        self.superseded_findings: int = 0
+        self.superseded_assets: int = 0
+        self.would_supersede_findings: int = 0
+        self.would_supersede_assets: int = 0
 
         # Findings that no rule ever got to weigh in on, by cause: the
         # per-scope-reason counts are findings on hosts the A1 SCOPE GATE
@@ -223,17 +231,24 @@ class ExecutionReport:
         """Not failures: an offline host is deferred to a future run by design (S-02)."""
         return sum(1 for a in self.actions if a.action_type == "SKIP_OFFLINE")
 
+    @property
+    def already_absent_count(self) -> int:
+        """REMOVEs AD verified were already absent - a subset of executed_action_count."""
+        return sum(1 for a in self.actions if a.already_absent)
+
     def record_initial_state(self, asset_name: str, groups: List[str]):
         """Record the initial AD group membership of an asset."""
         self.initial_states[asset_name] = groups
 
-    def record_action(self, asset_name: str, action: str, group: str, reason: str):
+    def record_action(self, asset_name: str, action: str, group: str, reason: str,
+                      already_absent: bool = False):
         """Record an action taken on an asset."""
         record = ActionRecord(
             asset_name=asset_name,
             action_type=action,
             group_name=group,
-            reason=reason
+            reason=reason,
+            already_absent=already_absent,
         )
         self.actions.append(record)
         logger.debug(f"Report Action Recorded: {action} {group} for {asset_name} ({reason})")
@@ -387,7 +402,9 @@ class ExecutionReport:
 
     def record_inventory_totals(
         self, fetched: int, parsed: int, in_inventory: int, assets: int,
-        duplicates_collapsed: int = 0,
+        duplicates_collapsed: int = 0, superseded_findings: int = 0,
+        superseded_assets: int = 0, would_supersede_assets: int = 0,
+        would_supersede_findings: int = 0,
     ) -> None:
         """Record Phase 1's input totals: raw Tenable records, records that
         parsed into findings, findings that made it into the inventory, the
@@ -397,6 +414,10 @@ class ExecutionReport:
         self.vulns_in_inventory = in_inventory
         self.total_assets = assets
         self.duplicates_collapsed = duplicates_collapsed
+        self.superseded_findings = superseded_findings
+        self.superseded_assets = superseded_assets
+        self.would_supersede_assets = would_supersede_assets
+        self.would_supersede_findings = would_supersede_findings
 
     def record_dropped_vulns(self, reason: str, count: int) -> None:
         """
@@ -486,10 +507,12 @@ class ExecutionReport:
             # and made this fail on any run where Tenable repeated a finding.
             check("Findings reached inventory",
                   self.vulns_parsed,
-                  self.vulns_in_inventory + no_identifier + self.duplicates_collapsed,
+                  self.vulns_in_inventory + no_identifier + self.duplicates_collapsed
+                  + self.superseded_findings,
                   "parsed",
                   f"in inventory ({self.vulns_in_inventory}) + identifier-less "
-                  f"({no_identifier}) + duplicates ({self.duplicates_collapsed})"),
+                  f"({no_identifier}) + duplicates ({self.duplicates_collapsed}) "
+                  f"+ superseded ({self.superseded_findings})"),
             # Every finding in the inventory got a phase.
             check("Findings have a phase",
                   self.vulns_in_inventory,
@@ -577,6 +600,7 @@ class ExecutionReport:
         lines.append(f"ARMOR-III Execution Report - {self.region}")
         local_time = self.timestamp + timedelta(hours=self._display_utc_offset_hours)
         lines.append(f"Timestamp: {local_time.strftime('%Y-%m-%d %H:%M:%S')} (UTC{self._display_utc_offset_hours:+d})")
+        lines.append(f"Domain Controller: {self.domain_controller or '(serverless)'}")
         lines.append("=" * 50)
         
         lines.append(f"\n[Input]")
@@ -584,6 +608,11 @@ class ExecutionReport:
         lines.append(f"Findings Parsed: {self.vulns_parsed}")
         lines.append(f"Findings In Inventory: {self.vulns_in_inventory}")
         lines.append(f"Duplicate Findings Collapsed: {self.duplicates_collapsed}")
+        lines.append(f"Superseded Agent Identities: {self.superseded_assets} "
+                     f"({self.superseded_findings} findings dropped)")
+        lines.append(f"Would Supersede (setting off, nothing removed): "
+                     f"{self.would_supersede_assets} identities "
+                     f"({self.would_supersede_findings} findings)")
         lines.append(f"Assets Built: {self.total_assets}")
         lines.append(f"  Identified as Virtual: {self.virtual_asset_count}")
 
@@ -602,6 +631,7 @@ class ExecutionReport:
         lines.append(f"Actions Planned: {self.planned_action_count}")
         lines.append(f"Actions Attempted: {len(self.actions)}")
         lines.append(f"  Executed: {self.executed_action_count}")
+        lines.append(f"    Already Absent (verified): {self.already_absent_count}")
         lines.append(f"  Failed: {self.failed_action_count}")
         lines.append(f"  Skipped (Offline): {self.skipped_offline_count}")
         lines.append(f"  Dropped (no group configured): {self.dropped_action_count}")

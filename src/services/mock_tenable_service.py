@@ -1,7 +1,7 @@
 import json
 import logging
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from src.models.vuln_record import VulnRecord
 from src.utils.run_status import get_run_status, CATEGORY_TENABLE_PARSE
 
@@ -17,7 +17,7 @@ class MockTenableService:
         if not self.mock_file_path.exists():
             raise FileNotFoundError(f"Mock file not found: {mock_file_path}")
 
-    def get_vulnerabilities(self, repository_id: str = None) -> List[VulnRecord]:
+    def get_vulnerabilities(self, repository_ids: Optional[List[str]] = None) -> List[VulnRecord]:
         """
         Load vulnerabilities from the configured JSON file.
         """

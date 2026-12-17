@@ -234,7 +234,7 @@ class TestPipelineExecution(unittest.TestCase):
         self.approvals.save.assert_called_once()
         mock_snapshot_cls.return_value.remove_all_for_hosts.assert_called_once()
         purged = mock_snapshot_cls.return_value.remove_all_for_hosts.call_args[0][0]
-        self.assertEqual(sorted(purged), ["host1.corp", "host2.corp"])
+        self.assertEqual(sorted(purged), ["host1", "host2"])
         # The old per-host method must not be used anymore from this call site.
         mock_snapshot_cls.return_value.remove_all_for_host.assert_not_called()
 
@@ -397,9 +397,58 @@ class TestPipelineExecution(unittest.TestCase):
         pipeline.execute("CON")
 
         self.ad.remove_from_group.assert_called_once()
-        self.approvals.remove_all_for_host.assert_called_once_with("ghost-pc.corp.com")
+        # Purge key is the reconciler join key, not AD's DNSHostName: a ghost's
+        # DNSHostName first label can differ from the roster CN it was approved under.
+        self.approvals.remove_all_for_host.assert_called_once_with("ghost-pc")
         self.approvals.save.assert_called_once()
-        mock_snapshot_cls.return_value.remove_all_for_hosts.assert_called_once_with(["ghost-pc.corp.com"])
+        mock_snapshot_cls.return_value.remove_all_for_hosts.assert_called_once_with(["ghost-pc"])
+
+    @patch('src.core.pipeline.SnapshotManager')
+    @patch('src.core.pipeline.EligibilityEngine')
+    @patch('src.core.pipeline.EtpManager')
+    @patch('src.core.pipeline.AssetInventory')
+    @patch('src.utils.network_utils.is_system_online')
+    def test_ghost_removal_passes_roster_name_to_the_remove(self, mock_online, mock_inv_cls, mock_etp_cls, mock_engine_cls, mock_snapshot_cls):
+        """The remove is verified against the roster CN, not whatever
+        DNSHostName resolved the DN from."""
+        pipeline = Pipeline(self.config, self.tenable, self.ad, self.approvals, self.audit, self.circuit, None, "1", region="CON")
+        mock_repo = mock_inv_cls.return_value
+        mock_repo.assets = {}
+        pipeline.repo = mock_repo
+        self.config.get_security_groups.return_value = {"workstation": "Q_GRP", "pre_q_workstation": "PRE_Q_GRP"}
+        self.ad.get_group_members.side_effect = lambda g: ["ghost-pc"] if g == "Q_GRP" else []
+        mock_online.return_value = True
+        self.ad.get_group_dn.return_value = "CN=Q_GRP,DC=com"
+        self.ad.remove_from_group.return_value = True
+        self.ad.get_computer_info.return_value = {"DNSHostName": "other.corp.com", "DistinguishedName": "CN=other,DC=com"}
+
+        pipeline.execute("CON")
+
+        self.assertEqual(self.ad.remove_from_group.call_args.kwargs["member_name"], "ghost-pc")
+
+    @patch('src.core.pipeline.SnapshotManager')
+    @patch('src.core.pipeline.EligibilityEngine')
+    @patch('src.core.pipeline.EtpManager')
+    @patch('src.core.pipeline.AssetInventory')
+    @patch('src.utils.network_utils.is_system_online')
+    def test_failed_remove_result_does_not_purge_approvals(self, mock_online, mock_inv_cls, mock_etp_cls, mock_engine_cls, mock_snapshot_cls):
+        from src.models.group_membership import RemoveOutcome, RemoveResult
+        pipeline = Pipeline(self.config, self.tenable, self.ad, self.approvals, self.audit, self.circuit, None, "1", region="CON")
+        mock_repo = mock_inv_cls.return_value
+        mock_repo.assets = {}
+        pipeline.repo = mock_repo
+        self.config.get_security_groups.return_value = {"workstation": "Q_GRP", "pre_q_workstation": "PRE_Q_GRP"}
+        self.ad.get_group_members.side_effect = lambda g: ["ghost-pc"] if g == "Q_GRP" else []
+        mock_online.return_value = True
+        self.ad.get_group_dn.return_value = "CN=Q_GRP,DC=com"
+        self.ad.remove_from_group.return_value = RemoveResult(
+            RemoveOutcome.FAILED, failure_reason="identity_mismatch")
+        self.ad.get_computer_info.return_value = {"DNSHostName": "ghost-pc.corp.com", "DistinguishedName": "CN=ghost,DC=com"}
+
+        pipeline.execute("CON")
+
+        self.approvals.remove_all_for_host.assert_not_called()
+        mock_snapshot_cls.return_value.remove_all_for_hosts.assert_not_called()
 
     @patch('src.core.pipeline.SnapshotManager')
     @patch('src.core.pipeline.EligibilityEngine')
@@ -735,6 +784,10 @@ class TestPipelineRunAnalytics(unittest.TestCase):
         mock_repo = mock_inv_cls.return_value
         mock_repo.dropped_no_identifier = 2
         mock_repo.duplicates_collapsed = 0
+        mock_repo.superseded_findings = 0
+        mock_repo.superseded_assets = 0
+        mock_repo.would_supersede_assets = 0
+        mock_repo.would_supersede_findings = 0
         # Phase 1 derives its input totals from what Tenable returned, so the
         # fetch must be consistent with the inventory the mock reports: 5
         # findings parsed = 3 folded into assets + 2 with no usable identifier.
@@ -1132,3 +1185,151 @@ class TestShortNameCollisionStamping(unittest.TestCase):
         Pipeline._build_reconciliation_inputs([solo])
 
         self.assertEqual(solo.short_name_collision_with, [])
+
+
+class TestPhase6RemovePurgeGate(unittest.TestCase):
+    """A host can now have several REMOVEs in one run (one per roster group that
+    holds it), and Pre-Quarantine removals run before Quarantine ones. Approvals
+    and snapshot rows may only be purged once EVERY planned removal for the host
+    has completed - otherwise a host still sitting in a Quarantine group because
+    it was offline (S-02) loses the approvals that justify it."""
+
+    def setUp(self):
+        self.config = MagicMock()
+        self.config.data_path = MagicMock()
+        self.config.system.display_utc_offset_hours = 0
+        self.config.should_approve_pending.return_value = False
+        self.config.get_security_groups.return_value = {
+            "workstation": "Q_WS",
+            "server": "Q_SRV",
+            "pre_q_workstation": "PRE_Q_WS",
+            "pre_q_server": "PRE_Q_SRV",
+        }
+        self.tenable = MagicMock()
+        self.ad = MagicMock()
+        self.ad.is_vip_computer.return_value = False
+        self.ad.get_group_dn.side_effect = lambda name: f"CN={name},DC=com"
+        self.ad.remove_from_group.return_value = True
+        self.ad.add_to_group.return_value = True
+        self.approvals = MagicMock()
+        self.approvals.approvals = {}
+        self.approvals.prune_stale.return_value = 0
+        self.audit = MagicMock()
+        self.circuit = MagicMock()
+
+    def _pipeline(self):
+        return Pipeline(
+            self.config, self.tenable, self.ad, self.approvals, self.audit,
+            self.circuit, None, ["1"], region="CON",
+        )
+
+    def _members(self, rosters):
+        self.ad.get_group_members.side_effect = lambda g: rosters.get(g, [])
+
+    @staticmethod
+    def _compliant_asset(dns_name="h.corp"):
+        asset = AssetRecord(
+            uuid="1", dns_name=dns_name, ip_address="1.1.1.1", netbios_name="",
+            mac_address="", ad_distinguished_name="CN=h,DC=com",
+        )
+        asset.lifecycle_phase = LifecyclePhase.COMPLIANT
+        return asset
+
+    @patch("src.core.pipeline.SnapshotManager")
+    @patch("src.core.pipeline.EligibilityEngine")
+    @patch("src.core.pipeline.EtpManager")
+    @patch("src.core.pipeline.AssetInventory")
+    @patch("src.utils.network_utils.is_system_online")
+    def test_offline_quarantine_skip_blocks_purge_even_if_preq_remove_succeeded(
+        self, mock_online, mock_inv_cls, mock_etp_cls, mock_engine_cls, mock_snap_cls
+    ):
+        """The Pre-Q REMOVE runs first and succeeds; the Quarantine REMOVE is
+        then skipped because the host is offline. The host is STILL in a
+        Quarantine group, so its approvals must survive (CLAUDE.md)."""
+        asset = self._compliant_asset()
+        mock_inv_cls.return_value.assets = {"1": asset}
+        pipeline = self._pipeline()
+        pipeline.repo = mock_inv_cls.return_value
+        self._members({"PRE_Q_WS": ["h"], "Q_SRV": ["h"]})
+        mock_online.return_value = False
+
+        pipeline.execute("CON")
+
+        self.assertEqual(self.ad.remove_from_group.call_count, 1)  # only the Pre-Q one
+        self.approvals.remove_all_for_host.assert_not_called()
+        self.approvals.save.assert_not_called()
+        mock_snap_cls.return_value.remove_all_for_hosts.assert_not_called()
+
+    @patch("src.core.pipeline.SnapshotManager")
+    @patch("src.core.pipeline.EligibilityEngine")
+    @patch("src.core.pipeline.EtpManager")
+    @patch("src.core.pipeline.AssetInventory")
+    @patch("src.utils.network_utils.is_system_online")
+    def test_host_in_both_preq_groups_purged_once(
+        self, mock_online, mock_inv_cls, mock_etp_cls, mock_engine_cls, mock_snap_cls
+    ):
+        asset = self._compliant_asset()
+        mock_inv_cls.return_value.assets = {"1": asset}
+        pipeline = self._pipeline()
+        pipeline.repo = mock_inv_cls.return_value
+        self._members({"PRE_Q_WS": ["h"], "PRE_Q_SRV": ["h"]})
+
+        pipeline.execute("CON")
+
+        self.assertEqual(self.ad.remove_from_group.call_count, 2)
+        self.approvals.remove_all_for_host.assert_called_once_with("h")
+        self.approvals.save.assert_called_once()
+        mock_snap_cls.return_value.remove_all_for_hosts.assert_called_once_with(["h"])
+
+    @patch("src.core.pipeline.SnapshotManager")
+    @patch("src.core.pipeline.EligibilityEngine")
+    @patch("src.core.pipeline.EtpManager")
+    @patch("src.core.pipeline.AssetInventory")
+    @patch("src.utils.network_utils.is_system_online")
+    def test_partial_remove_failure_blocks_purge(
+        self, mock_online, mock_inv_cls, mock_etp_cls, mock_engine_cls, mock_snap_cls
+    ):
+        asset = self._compliant_asset()
+        mock_inv_cls.return_value.assets = {"1": asset}
+        pipeline = self._pipeline()
+        pipeline.repo = mock_inv_cls.return_value
+        self._members({"PRE_Q_WS": ["h"], "PRE_Q_SRV": ["h"]})
+        # One of the two removals fails at the AD layer.
+        self.ad.remove_from_group.side_effect = (
+            lambda dn, group_dn, **_kw: group_dn != "CN=PRE_Q_SRV,DC=com"
+        )
+
+        pipeline.execute("CON")
+
+        self.assertEqual(self.ad.remove_from_group.call_count, 2)
+        self.approvals.remove_all_for_host.assert_not_called()
+        self.approvals.save.assert_not_called()
+        mock_snap_cls.return_value.remove_all_for_hosts.assert_not_called()
+
+    @patch("src.core.pipeline.SnapshotManager")
+    @patch("src.core.pipeline.EligibilityEngine")
+    @patch("src.core.pipeline.EtpManager")
+    @patch("src.core.pipeline.AssetInventory")
+    @patch("src.utils.network_utils.is_system_online")
+    def test_removal_dropped_for_missing_group_config_blocks_purge(
+        self, mock_online, mock_inv_cls, mock_etp_cls, mock_engine_cls, mock_snap_cls
+    ):
+        """A REMOVE dropped because its group has no configured name never ran,
+        so the host is still in that group - it counts as a planned removal."""
+        asset = self._compliant_asset()
+        mock_inv_cls.return_value.assets = {"1": asset}
+        pipeline = self._pipeline()
+        pipeline.repo = mock_inv_cls.return_value
+        self.config.get_security_groups.return_value = {
+            "workstation": "Q_WS",
+            "pre_q_workstation": "PRE_Q_WS",
+            "pre_q_server": "PRE_Q_SRV",
+            "server": "",
+        }
+        self._members({"PRE_Q_WS": ["h"], "": ["h"]})
+        mock_online.return_value = True
+
+        pipeline.execute("CON")
+
+        self.approvals.remove_all_for_host.assert_not_called()
+        mock_snap_cls.return_value.remove_all_for_hosts.assert_not_called()
