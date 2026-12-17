@@ -6,10 +6,10 @@ The run does real AD adds and removes, so the only thing standing between it and
 the live groups is which group names the settings carry. This tool makes that
 impossible to get wrong by accident:
 
-    python utils/fake_group_run.py build   --region CON --fake-groups FILE --sandbox DIR
-    python utils/fake_group_run.py check   --region CON --fake-groups FILE --sandbox DIR
-    python utils/fake_group_run.py run     --region CON --fake-groups FILE --sandbox DIR
-    python utils/fake_group_run.py allowed FILE      # JSON list, for seed_fake_groups.ps1
+    python utils/fake_group_run.py build --region CON --fake-groups FILE --sandbox DIR --source INSTALL
+    python utils/fake_group_run.py check --region CON --fake-groups FILE --sandbox DIR --source INSTALL
+    python utils/fake_group_run.py run   --region CON --fake-groups FILE --sandbox DIR --source INSTALL
+    python utils/fake_group_run.py allowed FILE --source PRODUCTION_INSTALL   # for seed_fake_groups.ps1
 
 build  copies the install (src/, data/, enc/, .env) into DIR, rewrites that copy's
        settings.toml so the region's four groups are the fake ones and the SQUIRE
@@ -28,13 +28,18 @@ allow-list the pre-flight checks the sandbox settings against:
     server            = "..."
     pre_q_workstation = "..."
     pre_q_server      = "..."
-    # extra_allowed = ["..."]   # optional further fake groups, e.g. a spare
+
+    # optional, top level (not under [groups]):
+    # extra_allowed = ["..."]
+    
 
 No group name appears in this file or in the repository.
 """
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +52,9 @@ COPY_DIRS = ("src", "data", "enc")
 COPY_FILES = (".env",)
 SETTINGS_REL = Path("src") / "config" / "settings.toml"
 EXIT_PREFLIGHT = 3
+
+
+_LDAP_SPECIAL = re.compile(r"[*()\\\x00/<>]")
 
 
 class PreflightError(Exception):
@@ -63,6 +71,9 @@ def load_fake_list(path: Path) -> dict:
     groups = data.get("groups", {})
     if not isinstance(groups, dict) or not groups:
         raise PreflightError(f"{path}: no [groups] table - the fake list is empty")
+    unknown = sorted(set(groups) - set(GROUP_KEYS))
+    if unknown:
+        raise PreflightError(f"{path}: unknown key(s) under [groups]: {unknown} (extra_allowed is a top-level key)")
     for k in GROUP_KEYS:
         v = groups.get(k)
         if not isinstance(v, str) or not v.strip():
@@ -70,6 +81,9 @@ def load_fake_list(path: Path) -> dict:
     extra = data.get("extra_allowed", [])
     if not isinstance(extra, list) or not all(isinstance(x, str) for x in extra):
         raise PreflightError(f"{path}: extra_allowed must be a list of text")
+    for name in list(groups.values()) + list(extra):
+        if _LDAP_SPECIAL.search(name) or name != name.strip():
+            raise PreflightError(f"{path}: a group name contains an LDAP special character or edge whitespace; refusing")
     allowed = {_norm(v) for v in groups.values()} | {_norm(x) for x in extra if x.strip()}
     return {"groups": {k: groups[k] for k in GROUP_KEYS}, "allowed": allowed}
 
@@ -80,6 +94,10 @@ def _settings(root: Path) -> dict:
 
 def _region_groups(settings: dict, region: str) -> dict:
     return settings.get("regions", {}).get(region, {}).get("security_groups", {}) or {}
+
+
+def _is_placeholder(name: str) -> bool:
+    return bool(re.search(r"<[^>]*>", name))
 
 
 def _all_region_groups(settings: dict) -> Set[str]:
@@ -129,6 +147,9 @@ def preflight(sandbox: Path, region: str, fake_file: Path, source: Optional[Path
         except (OSError, tomllib.TOMLDecodeError) as e:
             problems.append(f"source settings unreadable, cannot prove the groups differ from production: {e}")
             prod = set()
+        real = {n for n in _region_groups(_settings(Path(source)), region).values() if isinstance(n, str) and n.strip() and not _is_placeholder(n)}
+        if not real:
+            problems.append("source settings hold no real group names for this region (empty or placeholders) - point --source at the production install, or the overlap check proves nothing")
         for key, name in cfg.items():
             if isinstance(name, str) and _norm(name) in prod:
                 problems.append(f"{region}.{key}: group is a production group in the source settings - refusing")
@@ -137,6 +158,8 @@ def preflight(sandbox: Path, region: str, fake_file: Path, source: Optional[Path
     squire = str(settings.get("paths", {}).get("squire_export_dir", "") or "").strip()
     if not _squire_inside(squire, sandbox):
         problems.append("paths.squire_export_dir is not inside the sandbox (live SQUIRE would read it) - refusing")
+    if settings.get("authorization", {}).get(region, {}).get("approve_pending") is True:
+        problems.append("authorization.%s.approve_pending is true in the sandbox - a bulk approval would run; set it false in the sandbox copy" % region)
     if not (sandbox / "src" / "main.py").exists():
         problems.append("sandbox has no src/main.py")
     return problems
@@ -159,7 +182,10 @@ def _rewrite_groups_and_squire(text: str, region: str, groups: dict, squire_dir:
         out.append(line)
     result = "".join(out)
     if not seen_squire:
-        result = f"[paths]\nsquire_export_dir = '{squire_dir}'\n\n" + result
+        if re.search(r"^\s*\[paths\]", result, re.M):
+            result = re.sub(r"^(\s*\[paths\][^\r\n]*\r?\n)", lambda m: m.group(1) + f"squire_export_dir = '{squire_dir}'\n", result, count=1, flags=re.M)
+        else:
+            result = f"[paths]\nsquire_export_dir = '{squire_dir}'\n\n" + result
     return result
 
 
@@ -190,15 +216,43 @@ def build_sandbox(source: Path, sandbox: Path, region: str, fake_file: Path) -> 
     return sandbox
 
 
+def _clean_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE")}
+    env["PYTHONNOUSERSITE"] = "1"
+    return env
+
+
+_PROBE = (
+    "import sys,pathlib;r=sys.argv[1];sys.path.append(r);"
+    "import src.config.provider as m;from src.config.provider import ConfigProvider as C;"
+    "c=C();print(pathlib.Path(m.__file__).resolve());print(pathlib.Path(c.settings_path).resolve())"
+)
+
+
+def probe_import(sandbox: Path) -> List[str]:
+    """Ask the interpreter run() will use which provider.py and settings.toml main.py would load."""
+    sandbox = Path(sandbox).resolve()
+    r = subprocess.run([sys.executable, "-I", "-c", _PROBE, str(sandbox)], cwd=str(sandbox),
+                       env=_clean_env(), capture_output=True, text=True)
+    lines = r.stdout.split("\n")
+    if r.returncode != 0 or len([x for x in lines if x]) < 2:
+        return [f"import probe failed (cannot prove the sandbox code and settings are the ones loaded): {r.stderr.strip()[-300:]}"]
+    return [f"{what} resolves outside the sandbox: {p}" for what, p in zip(("provider.py", "settings.toml"), lines[:2])
+            if not Path(p).resolve().is_relative_to(sandbox)]
+
+
 def run(sandbox: Path, region: str, fake_file: Path, source: Optional[Path], extra: Optional[List[str]] = None) -> int:
     problems = preflight(sandbox, region, fake_file, source)
+    if not problems:
+        problems = probe_import(sandbox)
     if problems:
         print("PRE-FLIGHT FAILED - main.py was not started:", file=sys.stderr)
         for p in problems:
             print(f"  - {p}", file=sys.stderr)
         return EXIT_PREFLIGHT
-    cmd = [sys.executable, str(Path(sandbox) / "src" / "main.py"), "--region", region] + (extra or [])
-    return subprocess.call(cmd, cwd=str(sandbox))
+    extra = [a for i, a in enumerate(extra or []) if not (i == 0 and a == "--")]
+    cmd = [sys.executable, "-I", str(Path(sandbox) / "src" / "main.py"), "--region", region] + extra
+    return subprocess.call(cmd, cwd=str(sandbox), env=_clean_env())
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -206,22 +260,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     if argv[:1] == ["allowed"]:
         # Used by seed_fake_groups.ps1 so it checks the same typed-in list. Prints JSON.
         import json
-        if len(argv) != 2:
-            print("usage: fake_group_run.py allowed FILE", file=sys.stderr)
+        if len(argv) != 4 or argv[2] != "--source":
+            print("usage: fake_group_run.py allowed FILE --source PRODUCTION_INSTALL", file=sys.stderr)
             return 2
         try:
-            print(json.dumps(sorted(load_fake_list(Path(argv[1]))["allowed"])))
+            allowed = load_fake_list(Path(argv[1]))["allowed"]
+            prod = _all_region_groups(_settings(Path(argv[3])))
+            if not prod or any(_is_placeholder(n) for n in prod):
+                raise PreflightError("source settings hold no real group names; cannot prove the fake list is disjoint")
+            if allowed & prod:
+                raise PreflightError("the fake list names a group the production settings also use")
+            print(json.dumps(sorted(allowed)))
         except (PreflightError, OSError, tomllib.TOMLDecodeError) as e:
             print(f"REFUSED: {e}", file=sys.stderr)
             return EXIT_PREFLIGHT
         return 0
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(allow_abbrev=False, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=("build", "check", "run"))
     ap.add_argument("--region", required=True, choices=("CON", "EUR", "PAC", "ENT"))
     ap.add_argument("--fake-groups", required=True, type=Path)
     ap.add_argument("--sandbox", required=True, type=Path)
-    ap.add_argument("--source", type=Path, default=Path(__file__).resolve().parent.parent,
-                    help="the install to copy and compare against (default: this checkout)")
+    ap.add_argument("--source", type=Path, required=True,
+                    help="the PRODUCTION install: copied from, and compared against so no fake group is a real one")
     args, rest = ap.parse_known_args(argv)
     try:
         if args.command == "build":

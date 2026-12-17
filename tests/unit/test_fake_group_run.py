@@ -128,8 +128,8 @@ def test_run_does_not_launch_when_preflight_fails(install, monkeypatch):
 
 
 def test_allowed_prints_normalised_names(install, capsys):
-    _, fakes, _ = install
-    assert F.main(["allowed", str(fakes)]) == 0
+    src, fakes, _ = install
+    assert F.main(["allowed", str(fakes), "--source", str(src)]) == 0
     assert '"fake_ws"' in capsys.readouterr().out
 
 
@@ -139,3 +139,63 @@ def test_cli_check_exit_code(install):
     s = sb / "src" / "config" / "settings.toml"
     s.write_text(s.read_text().replace("FAKE_WS", "REAL_WS"))
     assert F.main(["check", "--region", "CON", "--fake-groups", str(fakes), "--sandbox", str(sb), "--source", str(src)]) == 3
+
+
+def test_allowed_refuses_overlap_with_production(install):
+    src, fakes, sb = install
+    bad = sb.parent / "bad2.toml"
+    bad.write_text(FAKES.replace("FAKE_WS", "Real_WS"))
+    assert F.main(["allowed", str(bad), "--source", str(src)]) == 3
+
+
+def test_fake_list_rejects_unknown_group_key_and_ldap_chars(install):
+    _, _, sb = install
+    for body in (FAKES + 'spare = "X"\n', FAKES.replace("FAKE_WS", "FAKE*")):
+        f = sb.parent / "x.toml"
+        f.write_text(body)
+        with pytest.raises(F.PreflightError):
+            F.load_fake_list(f)
+
+
+def test_preflight_refuses_placeholder_production_source(install):
+    src, fakes, sb = install
+    F.build_sandbox(src, sb, "CON", fakes)
+    s = src / "src" / "config" / "settings.toml"
+    s.write_text(s.read_text().replace("REAL_", "<REAL>_"))
+    assert any("no real group names" in p for p in F.preflight(sb, "CON", fakes, src))
+
+
+def test_preflight_refuses_approve_pending_true(install):
+    src, fakes, sb = install
+    F.build_sandbox(src, sb, "CON", fakes)
+    s = sb / "src" / "config" / "settings.toml"
+    s.write_text(s.read_text() + "\n[authorization.CON]\napprove_pending = true\n")
+    assert any("approve_pending" in p for p in F.preflight(sb, "CON", fakes, src))
+
+
+def test_probe_refuses_when_provider_resolves_elsewhere(install, tmp_path, monkeypatch):
+    src, fakes, sb = install
+    F.build_sandbox(src, sb, "CON", fakes)
+    # no real provider in the toy sandbox: the probe cannot prove anything, so it must refuse
+    assert F.probe_import(sb)
+
+
+def test_probe_passes_on_a_real_sandbox_and_ignores_pythonpath(tmp_path, monkeypatch):
+    repo = Path(__file__).resolve().parents[2]
+    sb = tmp_path / "sb"
+    import shutil
+    shutil.copytree(repo / "src", sb / "src", ignore=shutil.ignore_patterns("__pycache__"))
+    other = tmp_path / "other"
+    shutil.copytree(repo / "src", other / "src", ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setenv("PYTHONPATH", str(other))
+    assert F.probe_import(sb) == []
+
+
+def test_extra_double_dash_is_dropped(install, monkeypatch):
+    src, fakes, sb = install
+    F.build_sandbox(src, sb, "CON", fakes)
+    seen = []
+    monkeypatch.setattr(F, "probe_import", lambda s: [])
+    monkeypatch.setattr(F.subprocess, "call", lambda cmd, **k: seen.append(cmd) or 0)
+    assert F.run(sb, "CON", fakes, src, ["--", "--debug"]) == 0
+    assert seen[0][-1] == "--debug" and "--" not in seen[0]

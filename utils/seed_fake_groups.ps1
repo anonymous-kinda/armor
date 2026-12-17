@@ -27,16 +27,18 @@
                                               'member of both groups of one tier' WARNING and two REMOVEs)
 
 .EXAMPLE
-  .\seed_fake_groups.ps1 -Mode Report -Plan .\plan.json -FakeGroups .\fakes.toml -Out .\before.csv
-  .\seed_fake_groups.ps1 -Mode Seed   -Plan .\plan.json -FakeGroups .\fakes.toml -WhatIf
-  .\seed_fake_groups.ps1 -Mode Seed   -Plan .\plan.json -FakeGroups .\fakes.toml
-  .\seed_fake_groups.ps1 -Mode Empty  -Plan .\plan.json -FakeGroups .\fakes.toml   # undo
+  .\seed_fake_groups.ps1 -Mode Report -Plan .\plan.json -FakeGroups .\fakes.toml -Source D:\armor -Out .\before.csv
+  .\seed_fake_groups.ps1 -Mode Seed   -Plan .\plan.json -FakeGroups .\fakes.toml -Source D:\armor -WhatIf
+  .\seed_fake_groups.ps1 -Mode Seed   -Plan .\plan.json -FakeGroups .\fakes.toml -Source D:\armor
+  .\seed_fake_groups.ps1 -Mode Empty  -Plan .\plan.json -FakeGroups .\fakes.toml -Source D:\armor   # undo (-All: every member)
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
 param(
     [Parameter(Mandatory)][ValidateSet('Seed', 'Report', 'Empty')][string]$Mode,
     [Parameter(Mandatory)][string]$Plan,
     [Parameter(Mandatory)][string]$FakeGroups,
+    [Parameter(Mandatory)][string]$Source,   # the PRODUCTION install; the fake list must be disjoint from its groups
+    [switch]$All,             # Empty: remove EVERY direct member of the four fake groups (default: only the plan's computers)
     [string]$Server,          # pin one DC for every call, as the pipeline does
     [string]$Out,             # Report: also write the roster to this CSV
     [string]$Python = 'python'
@@ -45,7 +47,7 @@ $ErrorActionPreference = 'Stop'
 Import-Module ActiveDirectory
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$allowedJson = & $Python (Join-Path $here 'fake_group_run.py') allowed $FakeGroups
+$allowedJson = & $Python (Join-Path $here 'fake_group_run.py') allowed $FakeGroups --source $Source
 if ($LASTEXITCODE -ne 0) { throw 'The fake list could not be read; refusing.' }
 $allowed = @($allowedJson | ConvertFrom-Json | ForEach-Object { $_.ToLowerInvariant() })
 
@@ -62,20 +64,30 @@ foreach ($k in $keys) {
 $adArgs = @{}
 if ($Server) { $adArgs['Server'] = $Server }
 
+function Esc([string]$v) { $v.Replace("'", "''") }
+
+function Resolve-Group($key) {
+    $n = Esc $groupNames[$key]
+    $g = @(Get-ADGroup -Filter "Name -eq '$n' -or sAMAccountName -eq '$n'" -Properties MemberOf @adArgs)
+    if ($g.Count -ne 1) { throw "Group for '$key' resolved to $($g.Count) objects; refusing." }
+    if ($g[0].MemberOf.Count -gt 0) { throw "Group for '$key' is a member of another group (nesting would give these writes real effect); refusing." }
+    $g[0]
+}
+
 function Get-Roster {
     foreach ($k in $keys) {
-        $g = Get-ADGroup -Identity $groupNames[$k] @adArgs
-        Get-ADGroupMember -Identity $g @adArgs |   # direct members only (no -Recursive), as the pipeline reads them
+        $g = Resolve-Group $k
+        Get-ADGroupMember -Identity $g @adArgs |   # direct members only (no -Recursive); NOTE the pipeline itself reads nested membership too
             ForEach-Object { [pscustomobject]@{ Group = $groupNames[$k]; Key = $k; Member = $_.Name; DN = $_.distinguishedName } }
     }
 }
 
 function Add-Seed($key, $computer) {
-    $c = Get-ADComputer -Filter "Name -eq '$computer'" @adArgs
-    if (-not $c) { throw "Computer '$computer' not found in AD." }
-    $g = Get-ADGroup -Identity $groupNames[$key] @adArgs
+    $c = @(Get-ADComputer -Filter "Name -eq '$(Esc $computer)'" @adArgs)
+    if ($c.Count -ne 1) { throw "Computer '$computer' matched $($c.Count) AD objects; need exactly 1." }
+    $g = Resolve-Group $key
     if ($PSCmdlet.ShouldProcess($groupNames[$key], "add $computer")) {
-        Add-ADGroupMember -Identity $g -Members $c @adArgs
+        Add-ADGroupMember -Identity $g -Members $c[0] @adArgs
         Write-Host "added $computer -> $($groupNames[$key])"
     }
 }
@@ -96,7 +108,9 @@ switch ($Mode) {
         Add-Seed 'server'      $c.both_tiers
     }
     'Empty' {
+        $mine = @($plan.computers.PSObject.Properties | ForEach-Object { $_.Value.ToString().ToLowerInvariant() })
         foreach ($m in @(Get-Roster)) {
+            if (-not $All -and $mine -notcontains $m.Member.ToLowerInvariant()) { Write-Host "left $($m.Member) in $($m.Group) (use -All to remove everything)"; continue }
             if ($PSCmdlet.ShouldProcess($m.Group, "remove $($m.Member)")) {
                 Remove-ADGroupMember -Identity $m.Group -Members $m.DN -Confirm:$false @adArgs
                 Write-Host "removed $($m.Member) <- $($m.Group)"
