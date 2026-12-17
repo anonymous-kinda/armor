@@ -171,6 +171,16 @@ def run(tmp_path: Path, monkeypatch, domain: Domain, findings: Iterable[Dict[str
         rows_by_repo.update(sc_rows)
     for row in findings:
         rows_by_repo.setdefault(row["repository"]["id"], []).append(row)
+    # A repository with no findings at all is indistinguishable from a repository that
+    # stopped answering, and the hardened branch refuses to run on it. Real
+    # repositories always hold findings for hosts nobody is acting on, so give each
+    # answering configured repository one young bystander finding.
+    for repo in [r.strip() for r in repos.split(",")]:
+        if repo not in set(silent_repos) and not rows_by_repo.setdefault(repo, []):
+            name = f"bystander{repo}"
+            if not any(a["name"] == name for a in domain.computers.values()):
+                domain.add_computer(name)
+            rows_by_repo[repo].append(finding(f"{name}.corp.example.com", 99000 + int(repo), 1, repo=repo))
     sc = FakeSecurityCenter(rows_by_repo, set(silent_repos))
     monkeypatch.setattr(tenable_service, "TenableSC", sc.client)
 
