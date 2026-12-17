@@ -64,7 +64,7 @@ inside the install), points the region's four groups at the fake ones, and sets 
 - `approve_pending` is true for the region (a bulk approval would run);
 - another region still has groups configured in the sandbox;
 - (`run` only) the interpreter, started the way `run` starts it (isolated mode, `PYTHONPATH` dropped), would load `provider.py` or `settings.toml` from anywhere outside the sandbox. `run` also launches `main.py` that way.
-- (`run` only) a fake group is not exactly one group in AD, is a member of any other group, or cannot be checked. `run` asks AD with the sandbox's own code (one read-only search per group, on the domain controller the run will pin), and refuses whenever the answer is missing or unreadable, so off Windows or without pywin32 `run` always refuses.
+- (`run` only) a fake group is not exactly one group in AD, is a member of any other group, or cannot be checked. `run` asks AD with the sandbox's own code (one read-only search per group, on the domain controller the run will pin), and refuses whenever the answer is missing or unreadable, so off Windows or without pywin32 `run` always refuses. It reads `memberOf` and also searches for groups listing the fake group as a member, and refuses if either finds one. Both answer only for what that domain controller holds: nesting into a domain-local group of another domain in the forest is not visible to it (the same limit as `seed_fake_groups.ps1`), so check that by hand if the forest has several domains.
 
 `python utils\fake_group_run.py check ...` repeats the settings pre-flight alone. `run` repeats it, adds the import probe
 and the AD check, and only then starts `main.py` (isolated mode, `PYTHONPATH` dropped); a failure means nothing starts. Only `--debug` and

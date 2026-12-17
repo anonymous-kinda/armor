@@ -34,6 +34,6 @@ and runs ARMOR. The details are in [operations.md](operations.md) and [CLAUDE.md
 
 ## Verification
 
-`python utils/selftest.py` must print **30/30** (it was 21/21). The nine new cases are for re-imaged
+`python utils/selftest.py` must print **31/31** (it was 21/21). The ten new cases are for re-imaged
 machines: three planted defects with supersession off, and the same run with supersession on, which must
-verify clean in all five tools and catch a superseded identity that is still exported. `verify_state_consistency.py` now checks the supersession lists against the export.
+really remove the stale identity, verify clean in all five tools and catch a superseded identity that is still exported. `verify_state_consistency.py` now checks the supersession lists against the export.

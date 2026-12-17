@@ -54,6 +54,7 @@ COPY_DIRS = ("src", "data", "enc")
 COPY_FILES = (".env",)
 SETTINGS_REL = Path("src") / "config" / "settings.toml"
 EXIT_PREFLIGHT = 3
+AD_CHECK_TIMEOUT_SECONDS = 600
 
 
 _LDAP_SPECIAL = re.compile(r"[*()\\\x00/<>]")
@@ -264,8 +265,11 @@ def probe_import(sandbox: Path) -> List[str]:
             if not Path(p).resolve().is_relative_to(sandbox)]
 
 
-# Read-only: one search per fake group, nothing else. Run like _PROBE, so the
-# AD code, settings and domain controller pin are the sandbox's own.
+# Read-only searches, nothing else: each fake group by name, then the groups that
+# list it as a member. The second search is the cross-check on memberOf, because
+# execute_query records a field it could not read as None, which would look like
+# "member of nothing". Run like _PROBE, so the AD code, settings and domain
+# controller pin are the sandbox's own.
 _AD_PROBE = (
     "import sys,json;r=sys.argv[1];sys.path.append(r);"
     "from src.config.provider import ConfigProvider as C;from src.services.ad_service import ADService as A;"
@@ -274,6 +278,9 @@ _AD_PROBE = (
     "for n in sys.argv[3:]:\n"
     " v=e(n);rows=x.execute_query(f'(&(objectClass=group)(|(name={v})(sAMAccountName={v})))',['distinguishedName','memberOf'])\n"
     " out[n]=[{'distinguishedName':w.get('distinguishedName'),'memberOf':w.get('memberOf')} for w in rows]\n"
+    " if len(rows)==1 and rows[0].get('distinguishedName'):\n"
+    "  d=e(str(rows[0]['distinguishedName']));"
+    "out[n][0]['parents']=[w.get('distinguishedName') for w in x.execute_query(f'(&(objectClass=group)(member={d}))',['distinguishedName'])]\n"
     "print(json.dumps(out,default=list))"
 )
 
@@ -303,6 +310,11 @@ def ad_group_problems(results: dict, names: List[str]) -> List[str]:
         elif _as_list(rows[0].get("memberOf")):
             problems.append(f"{n}: is a member of {len(_as_list(rows[0]['memberOf']))} other group(s); "
                             "a nested fake group would give the run's writes real effect")
+        elif not isinstance(rows[0].get("parents"), list):
+            problems.append(f"{n}: AD gave no answer to the search for groups holding it (cannot check it is not nested)")
+        elif rows[0]["parents"]:
+            problems.append(f"{n}: {len(rows[0]['parents'])} other group(s) list it as a member; "
+                            "a nested fake group would give the run's writes real effect")
     return problems
 
 
@@ -310,8 +322,11 @@ def check_groups_in_ad(sandbox: Path, region: str, names: List[str]) -> List[str
     """Ask AD, through the sandbox's own code, whether each fake group is safe. Any failure refuses."""
     import json
     sandbox = Path(sandbox).resolve()
-    r = subprocess.run([sys.executable, "-I", "-c", _AD_PROBE, str(sandbox), region, *names], cwd=str(sandbox),
-                       env=_clean_env(), capture_output=True, text=True)
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", _AD_PROBE, str(sandbox), region, *names], cwd=str(sandbox),
+                           env=_clean_env(), capture_output=True, text=True, timeout=AD_CHECK_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [f"AD check did not finish, so it cannot check the fake groups are not nested: {e}"]
     if r.returncode != 0:
         return [f"AD check failed, so it cannot check the fake groups are not nested: {r.stderr.strip()[-300:]}"]
     try:

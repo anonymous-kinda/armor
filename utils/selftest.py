@@ -468,7 +468,9 @@ def _resurrect_superseded(root: Path) -> None:
     the survivor's line is copied back under the stale identity's uuid."""
     path = root / "data" / "risk_exposure_CON.jsonl"
     assets = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    survivor = next(a for a in assets if a.get("superseded_identities"))
+    survivor = next((a for a in assets if a.get("superseded_identities")), None)
+    if survivor is None:
+        return  # nothing was superseded; the "stale identity removed" row already fails
     stale = json.loads(json.dumps(survivor))
     stale["uuid"] = survivor["superseded_identities"][0]["uuid"]
     stale["superseded_identities"] = []
@@ -638,6 +640,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         failures += 0 if caught else 1
         rows.append((label, tool, expected_check,
                      f"caught ({caught[0].severity})" if caught else "MISSED"))
+
+    # The switch-on clean checks mean nothing unless the stale identity was really
+    # removed: the export must hold exactly one reimg01 line, naming it superseded.
+    on_assets = [json.loads(line) for line in
+                 (clean_on / "data" / "risk_exposure_CON.jsonl").read_text().splitlines() if line.strip()]
+    reimg = [a for a in on_assets if a["dns_name"].startswith("reimg01")]
+    removed = (len(reimg) == 1 and [i["uuid"] for i in reimg[0].get("superseded_identities") or []]
+               == ["reimg-old-uuid"])
+    failures += 0 if removed else 1
+    rows.append(("clean run, supersession on", "(fixture)", "stale identity removed",
+                 "ok" if removed else f"UNEXPECTED: {len(reimg)} reimg01 lines"))
 
     # 3. a planted defect on the switch-on run
     case = workdir / "case_supersession_on_resurrected"
