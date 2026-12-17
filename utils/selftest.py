@@ -187,11 +187,20 @@ class StubTenable:
 # Fixture
 # ---------------------------------------------------------------------------
 
-def build_fixture(root: Path) -> StubAD:
-    """Run the real pipeline over a scenario covering every decision branch."""
+def build_fixture(root: Path, supersede: bool = False) -> StubAD:
+    """Run the real pipeline over a scenario covering every decision branch.
+
+    supersede=True runs the same scenario with [quarantine].supersede_stale_agents
+    on, so the stale reimg01 identity is removed rather than only reported.
+    """
     for sub in ("data", "logs", "src/config"):
         (root / sub).mkdir(parents=True, exist_ok=True)
-    (root / "src" / "config" / "settings.toml").write_text(SETTINGS.strip() + "\n")
+    settings = SETTINGS.strip() + "\n"
+    if supersede:
+        settings = settings.replace("infinite_days = 9999\n",
+                                    "infinite_days = 9999\nsupersede_stale_agents = true\n", 1)
+        assert "supersede_stale_agents = true" in settings
+    (root / "src" / "config" / "settings.toml").write_text(settings)
     (root / "data" / "etp_exemptions.csv").write_text(ETP_CSV)
 
     hosts: List[Tuple[str, Optional[dict]]] = []
@@ -454,6 +463,22 @@ def _supersede_but_keep_exporting(asset):
         asset["would_supersede_identities"] = []
 
 
+def _resurrect_superseded(root: Path) -> None:
+    """Setting-on run whose export still carries the identity it superseded:
+    the survivor's line is copied back under the stale identity's uuid."""
+    path = root / "data" / "risk_exposure_CON.jsonl"
+    assets = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    survivor = next((a for a in assets if a.get("superseded_identities")), None)
+    if survivor is None:
+        return  # nothing was superseded; the "stale identity removed" row already fails
+    stale = json.loads(json.dumps(survivor))
+    stale["uuid"] = survivor["superseded_identities"][0]["uuid"]
+    stale["superseded_identities"] = []
+    for v in stale.get("vulnerabilities") or []:
+        v["uuid"] = stale["uuid"]
+    path.write_text("\n".join(json.dumps(a) for a in assets + [stale]) + "\n")
+
+
 def _bad_age(asset):
     if asset["dns_name"].startswith("aging01"):
         asset["vulnerabilities"][0]["age_in_days"] = 3
@@ -573,16 +598,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     shutil.rmtree(clean, ignore_errors=True)
     clean.mkdir(parents=True)
 
+    clean_on = workdir / "clean_supersede_on"
+    shutil.rmtree(clean_on, ignore_errors=True)
+    clean_on.mkdir(parents=True)
+
     print("Building a synthetic run with the real pipeline ...")
     build_fixture(clean)
+    print("Building the same run with supersede_stale_agents on ...")
+    build_fixture(clean_on, supersede=True)
 
     failures = 0
     rows: List[Tuple[str, str, str, str]] = []
 
-    # 1. the clean run must pass everywhere
-    for tool in ("verify_decisions", "verify_state_consistency", "verify_audit_trail",
-                 "verify_ad_parity", "count_funnel"):
-        report = _run_tool(tool, clean)
+    # 1. the clean runs must pass everywhere, with the switch off and on
+    for label, root, tool in [(lbl, r, t) for lbl, r in (("clean run", clean),
+                                                          ("clean run, supersession on", clean_on))
+                              for t in ("verify_decisions", "verify_state_consistency",
+                                        "verify_audit_trail", "verify_ad_parity", "count_funnel")]:
+        report = _run_tool(tool, root)
         if args.verbose:
             print(report.render(limit=10, show=C.INFO))
         # count_funnel is a report, not a comparison: it is expected to make no
@@ -590,7 +623,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ok = report.count(C.FAIL) == 0 and (sum(report.compared.values()) > 0
                                             or tool == "count_funnel")
         failures += 0 if ok else 1
-        rows.append(("clean run", tool, "no FAIL findings",
+        rows.append((label, tool, "no FAIL findings",
                      "ok" if ok else f"UNEXPECTED: {report.count(C.FAIL)} FAIL, "
                                      f"{sum(report.compared.values())} compared"))
 
@@ -607,6 +640,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         failures += 0 if caught else 1
         rows.append((label, tool, expected_check,
                      f"caught ({caught[0].severity})" if caught else "MISSED"))
+
+    # The switch-on clean checks mean nothing unless the stale identity was really
+    # removed: the export must hold exactly one reimg01 line, naming it superseded.
+    on_assets = [json.loads(line) for line in
+                 (clean_on / "data" / "risk_exposure_CON.jsonl").read_text().splitlines() if line.strip()]
+    reimg = [a for a in on_assets if a["dns_name"].startswith("reimg01")]
+    removed = (len(reimg) == 1 and [i["uuid"] for i in reimg[0].get("superseded_identities") or []]
+               == ["reimg-old-uuid"])
+    failures += 0 if removed else 1
+    rows.append(("clean run, supersession on", "(fixture)", "stale identity removed",
+                 "ok" if removed else f"UNEXPECTED: {len(reimg)} reimg01 lines"))
+
+    # 3. a planted defect on the switch-on run
+    case = workdir / "case_supersession_on_resurrected"
+    shutil.rmtree(case, ignore_errors=True)
+    shutil.copytree(clean_on, case)
+    _resurrect_superseded(case)
+    report = _run_tool("verify_state_consistency", case)
+    caught = [f for f in report.findings
+              if f.check == "state.supersession" and f.severity in (C.FAIL, C.WARN)]
+    failures += 0 if caught else 1
+    rows.append(("supersession on: a superseded identity still exported",
+                 "verify_state_consistency", "state.supersession",
+                 f"caught ({caught[0].severity})" if caught else "MISSED"))
 
     print("\n" + C.table(["planted defect", "tool", "expected check", "result"], rows))
     total = len(rows)

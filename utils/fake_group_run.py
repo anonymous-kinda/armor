@@ -15,9 +15,11 @@ build  copies the install (src/, data/, enc/, .env) into DIR, rewrites that copy
        settings.toml so the region's four groups are the fake ones and the SQUIRE
        export goes to DIR/squire, and never touches the source install.
 check  the pre-flight alone. Exit 3 and a list of problems, or 0.
-run    pre-flight, then `python DIR/src/main.py --region R` with DIR as the working
-       directory (so data/, logs/ and enc/ are the copies). The pre-flight is not
-       optional: a failure means main.py is never started.
+run    pre-flight, then a read-only AD check, then `python DIR/src/main.py --region R`
+       with DIR as the working directory (so data/, logs/ and enc/ are the copies).
+       The AD check runs the sandbox's own AD code and refuses when a fake group is
+       not exactly one AD group, is a member of any other group, or cannot be
+       checked. Neither step is optional: a failure means main.py is never started.
 
 FILE is typed in on the machine where the run happens and is NEVER committed. It
 holds the fake group names (see docs/fake_group_test_run.md), and is also the
@@ -52,6 +54,7 @@ COPY_DIRS = ("src", "data", "enc")
 COPY_FILES = (".env",)
 SETTINGS_REL = Path("src") / "config" / "settings.toml"
 EXIT_PREFLIGHT = 3
+AD_CHECK_TIMEOUT_SECONDS = 600
 
 
 _LDAP_SPECIAL = re.compile(r"[*()\\\x00/<>]")
@@ -262,6 +265,79 @@ def probe_import(sandbox: Path) -> List[str]:
             if not Path(p).resolve().is_relative_to(sandbox)]
 
 
+# Read-only searches, nothing else: each fake group by name, then the groups that
+# list it as a member. The second search is the cross-check on memberOf, because
+# execute_query records a field it could not read as None, which would look like
+# "member of nothing". Run like _PROBE, so the AD code, settings and domain
+# controller pin are the sandbox's own.
+_AD_PROBE = (
+    "import sys,json;r=sys.argv[1];sys.path.append(r);"
+    "from src.config.provider import ConfigProvider as C;from src.services.ad_service import ADService as A;"
+    "from src.services.ldap_query_executor import escape_filter_value as e;"
+    "x=A(config_provider=C(),region=sys.argv[2])._executor;out={}\n"
+    "for n in sys.argv[3:]:\n"
+    " v=e(n);rows=x.execute_query(f'(&(objectClass=group)(|(name={v})(sAMAccountName={v})))',['distinguishedName','memberOf'])\n"
+    " out[n]=[{'distinguishedName':w.get('distinguishedName'),'memberOf':w.get('memberOf')} for w in rows]\n"
+    " if len(rows)==1 and rows[0].get('distinguishedName'):\n"
+    "  d=e(str(rows[0]['distinguishedName']));"
+    "out[n][0]['parents']=[w.get('distinguishedName') for w in x.execute_query(f'(&(objectClass=group)(member={d}))',['distinguishedName'])]\n"
+    "print(json.dumps(out,default=list))"
+)
+
+
+def _as_list(value) -> List[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        return [value]
+    return [str(v) for v in value]
+
+
+def ad_group_problems(results: dict, names: List[str]) -> List[str]:
+    """Each fake group must be exactly one AD group, and a member of no other group.
+
+    A fake group nested in a real one would give the run's writes real effect.
+    """
+    problems = []
+    for n in names:
+        rows = results.get(n) if isinstance(results, dict) else None
+        if not isinstance(rows, list):
+            problems.append(f"{n}: AD gave no answer for this group (cannot check it is not nested)")
+        elif len(rows) != 1:
+            problems.append(f"{n}: AD has {len(rows)} groups with this name; exactly one is required")
+        elif not isinstance(rows[0], dict) or not rows[0].get("distinguishedName"):
+            problems.append(f"{n}: AD returned the group without a distinguishedName (cannot check it)")
+        elif _as_list(rows[0].get("memberOf")):
+            problems.append(f"{n}: is a member of {len(_as_list(rows[0]['memberOf']))} other group(s); "
+                            "a nested fake group would give the run's writes real effect")
+        elif not isinstance(rows[0].get("parents"), list):
+            problems.append(f"{n}: AD gave no answer to the search for groups holding it (cannot check it is not nested)")
+        elif rows[0]["parents"]:
+            problems.append(f"{n}: {len(rows[0]['parents'])} other group(s) list it as a member; "
+                            "a nested fake group would give the run's writes real effect")
+    return problems
+
+
+def check_groups_in_ad(sandbox: Path, region: str, names: List[str]) -> List[str]:
+    """Ask AD, through the sandbox's own code, whether each fake group is safe. Any failure refuses."""
+    import json
+    sandbox = Path(sandbox).resolve()
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", _AD_PROBE, str(sandbox), region, *names], cwd=str(sandbox),
+                           env=_clean_env(), capture_output=True, text=True, timeout=AD_CHECK_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [f"AD check did not finish, so it cannot check the fake groups are not nested: {e}"]
+    if r.returncode != 0:
+        return [f"AD check failed, so it cannot check the fake groups are not nested: {r.stderr.strip()[-300:]}"]
+    try:
+        results = json.loads(r.stdout)
+    except ValueError:
+        return ["AD check gave unreadable output, so it cannot check the fake groups are not nested"]
+    if not isinstance(results, dict):
+        return ["AD check gave unreadable output, so it cannot check the fake groups are not nested"]
+    return ad_group_problems(results, names)
+
+
 def _extras_ok(extra: List[str]) -> bool:
     i = 0
     while i < len(extra):
@@ -287,6 +363,13 @@ def run(sandbox: Path, region: str, fake_file: Path, source: Optional[Path], ext
     if not _extras_ok(extra):
         print("PRE-FLIGHT FAILED - main.py was not started:\n  - only --debug and --mock-data FILE may be passed through "
               "(anything else, e.g. a second --region, could redirect the run)", file=sys.stderr)
+        return EXIT_PREFLIGHT
+    names = [v for v in _region_groups(_settings(Path(sandbox)), region).values() if isinstance(v, str)]
+    problems = check_groups_in_ad(sandbox, region, names)
+    if problems:
+        print("PRE-FLIGHT FAILED (AD check) - main.py was not started:", file=sys.stderr)
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr)
         return EXIT_PREFLIGHT
     cmd = [sys.executable, "-I", str(Path(sandbox) / "src" / "main.py"), "--region", region] + extra
     return subprocess.call(cmd, cwd=str(sandbox), env=_clean_env())

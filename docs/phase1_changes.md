@@ -20,7 +20,7 @@ and runs ARMOR. The details are in [operations.md](operations.md) and [CLAUDE.md
 | Tool | Use it for | PR |
 |---|---|---|
 | `utils/release_blockers.py` | After `preview_run.py`, the reason each grouped host would or would not be released. | #7 |
-| `utils/fake_group_run.py`, `utils/seed_fake_groups.ps1`, [fake_group_test_run.md](fake_group_test_run.md) | A full run against four fake AD groups, before touching the real ones. | #6 |
+| `utils/fake_group_run.py`, `utils/seed_fake_groups.ps1`, [fake_group_test_run.md](fake_group_test_run.md) | A full run against four fake AD groups, before touching the real ones. `run` refuses to start when a fake group is ambiguous in AD, nested in another group, or cannot be checked (so it only runs on Windows with pywin32). | #6 |
 | `utils/ise_compare.py` | Compare ARMOR's groups with ISE, using GET requests only. | #9 |
 | `tests/scenarios/` | The stuck-release cases, run against a fake AD and a fake Tenable. Run with `pytest -m scenario`. | #8 |
 
@@ -34,5 +34,6 @@ and runs ARMOR. The details are in [operations.md](operations.md) and [CLAUDE.md
 
 ## Verification
 
-`python utils/selftest.py` must print **24/24** (it was 21/21). The three new cases are for re-imaged
-machines. `verify_state_consistency.py` now checks the supersession lists against the export.
+`python utils/selftest.py` must print **31/31** (it was 21/21). The ten new cases are for re-imaged
+machines: three planted defects with supersession off, and the same run with supersession on, which must
+really remove the stale identity, verify clean in all five tools and catch a superseded identity that is still exported. `verify_state_consistency.py` now checks the supersession lists against the export.

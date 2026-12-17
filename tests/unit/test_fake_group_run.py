@@ -238,6 +238,7 @@ def test_extra_double_dash_is_dropped(install, monkeypatch):
     F.build_sandbox(src, sb, "CON", fakes)
     seen = []
     monkeypatch.setattr(F, "probe_import", lambda s: [])
+    monkeypatch.setattr(F, "check_groups_in_ad", lambda *a: [])
     monkeypatch.setattr(F.subprocess, "call", lambda cmd, **k: seen.append(cmd) or 0)
     assert F.run(sb, "CON", fakes, src, ["--", "--debug"]) == 0
     assert seen[0][-1] == "--debug" and "--" not in seen[0]
@@ -257,6 +258,7 @@ def test_extras_allow_debug_and_mock_data(install, monkeypatch):
     src, fakes, sb = install
     F.build_sandbox(src, sb, "CON", fakes)
     monkeypatch.setattr(F, "probe_import", lambda s: [])
+    monkeypatch.setattr(F, "check_groups_in_ad", lambda *a: [])
     monkeypatch.setattr(F.subprocess, "call", lambda *a, **k: 0)
     assert F.run(sb, "CON", fakes, src, ["--debug", "--mock-data", "m.json"]) == 0
 
@@ -267,3 +269,129 @@ def test_preflight_refuses_groups_left_on_another_region(install):
     s = sb / "src" / "config" / "settings.toml"
     s.write_text(s.read_text().replace('workstation = ""', 'workstation = "FAKE_WS"', 1))
     assert any("region EUR" in p for p in F.preflight(sb, "CON", fakes, src))
+
+
+# --- AD check: a fake group nested in another group, or one that cannot be checked, refuses the run ---
+
+GROUPS = ["FAKE_WS", "FAKE_SVR"]
+
+
+def _ok(name):
+    return [{"distinguishedName": f"CN={name},OU=Test,DC=example,DC=test", "memberOf": [], "parents": []}]
+
+
+def test_ad_verdict_passes_when_each_group_is_one_unnested_object():
+    assert F.ad_group_problems({n: _ok(n) for n in GROUPS}, GROUPS) == []
+
+
+def test_ad_verdict_refuses_a_nested_group():
+    rows = {n: _ok(n) for n in GROUPS}
+    rows["FAKE_SVR"][0]["memberOf"] = ["CN=Parent,OU=Groups,DC=example,DC=test"]
+    problems = F.ad_group_problems(rows, GROUPS)
+    assert len(problems) == 1 and "FAKE_SVR" in problems[0] and "member of" in problems[0]
+
+
+@pytest.mark.parametrize("member_of", ["CN=Parent,DC=example,DC=test", ("CN=Parent,DC=example,DC=test",)])
+def test_ad_verdict_refuses_nesting_however_the_value_is_shaped(member_of):
+    rows = {n: _ok(n) for n in GROUPS}
+    rows["FAKE_WS"][0]["memberOf"] = member_of
+    assert F.ad_group_problems(rows, GROUPS)
+
+
+@pytest.mark.parametrize("found", [[], _ok("FAKE_WS") + _ok("FAKE_WS")])
+def test_ad_verdict_refuses_a_group_that_is_not_exactly_one_object(found):
+    rows = {n: _ok(n) for n in GROUPS}
+    rows["FAKE_WS"] = found
+    problems = F.ad_group_problems(rows, GROUPS)
+    assert len(problems) == 1 and "FAKE_WS" in problems[0]
+
+
+def test_ad_verdict_refuses_a_group_with_no_answer():
+    problems = F.ad_group_problems({"FAKE_WS": _ok("FAKE_WS")}, GROUPS)
+    assert len(problems) == 1 and "FAKE_SVR" in problems[0]
+
+
+def test_ad_verdict_refuses_a_row_without_a_dn():
+    rows = {n: _ok(n) for n in GROUPS}
+    rows["FAKE_WS"] = [{"memberOf": []}]
+    assert F.ad_group_problems(rows, GROUPS)
+
+
+class _Done:
+    def __init__(self, rc, out="", err=""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+
+
+def test_ad_check_that_cannot_run_refuses(tmp_path, monkeypatch):
+    monkeypatch.setattr(F.subprocess, "run", lambda *a, **k: _Done(1, "", "ModuleNotFoundError: win32com"))
+    problems = F.check_groups_in_ad(tmp_path, "CON", GROUPS)
+    assert len(problems) == 1 and "cannot check" in problems[0]
+
+
+@pytest.mark.parametrize("out", ["", "not json", "[]", '{"FAKE_WS": "x"}'])
+def test_ad_check_with_unreadable_output_refuses(tmp_path, monkeypatch, out):
+    monkeypatch.setattr(F.subprocess, "run", lambda *a, **k: _Done(0, out))
+    assert F.check_groups_in_ad(tmp_path, "CON", GROUPS)
+
+
+def test_ad_check_runs_isolated_in_the_sandbox_and_reads_its_answer(tmp_path, monkeypatch):
+    import json
+    seen = {}
+
+    def fake_run(cmd, **k):
+        seen["cmd"], seen["k"] = cmd, k
+        return _Done(0, json.dumps({n: _ok(n) for n in GROUPS}))
+    monkeypatch.setattr(F.subprocess, "run", fake_run)
+    assert F.check_groups_in_ad(tmp_path, "CON", GROUPS) == []
+    assert seen["cmd"][1] == "-I" and seen["cmd"][-3:] == ["CON"] + GROUPS
+    assert seen["k"]["cwd"] == str(tmp_path.resolve()) and "PYTHONPATH" not in seen["k"]["env"]
+
+
+def test_ad_probe_queries_groups_read_only():
+    probe = F._AD_PROBE
+    assert "execute_query" in probe and "escape_filter_value" in probe
+    for write in ("add_to_group", "remove_from_group", "SetInfo", "Put(", ".Add(", ".Remove("):
+        assert write not in probe
+
+
+def test_run_refuses_when_ad_check_reports_a_problem(install, monkeypatch):
+    src, fakes, sb = install
+    F.build_sandbox(src, sb, "CON", fakes)
+    asked, called = [], []
+    monkeypatch.setattr(F, "probe_import", lambda s: [])
+    monkeypatch.setattr(F, "check_groups_in_ad", lambda s, r, names: asked.append(sorted(names)) or ["FAKE_WS is nested"])
+    monkeypatch.setattr(F.subprocess, "call", lambda *a, **k: called.append(a) or 0)
+    assert F.run(sb, "CON", fakes, src, []) == F.EXIT_PREFLIGHT and not called
+    assert asked == [sorted(["FAKE_WS", "FAKE_SVR", "FAKE_PWS", "FAKE_PSVR"])]
+
+
+def test_ad_verdict_refuses_a_group_another_group_lists_as_member():
+    # memberOf can read as empty when the field read fails; the reverse member= search must agree.
+    rows = {n: _ok(n) for n in GROUPS}
+    rows["FAKE_WS"][0]["parents"] = ["CN=Parent,DC=example,DC=test"]
+    problems = F.ad_group_problems(rows, GROUPS)
+    assert len(problems) == 1 and "FAKE_WS" in problems[0]
+
+
+@pytest.mark.parametrize("parents", [None, "CN=Parent,DC=example,DC=test"])
+def test_ad_verdict_refuses_when_the_reverse_search_has_no_usable_answer(parents):
+    rows = {n: _ok(n) for n in GROUPS}
+    if parents is None:
+        del rows["FAKE_WS"][0]["parents"]
+    else:
+        rows["FAKE_WS"][0]["parents"] = parents
+    assert F.ad_group_problems(rows, GROUPS)
+
+
+def test_ad_probe_cross_checks_with_a_member_search():
+    assert "(member=" in F._AD_PROBE
+
+
+@pytest.mark.parametrize("exc", [OSError("no interpreter"), F.subprocess.TimeoutExpired("python", 1)])
+def test_ad_check_that_errors_or_hangs_refuses_with_a_problem(tmp_path, monkeypatch, exc):
+    def boom(*a, **k):
+        assert k.get("timeout")
+        raise exc
+    monkeypatch.setattr(F.subprocess, "run", boom)
+    problems = F.check_groups_in_ad(tmp_path, "CON", GROUPS)
+    assert len(problems) == 1 and "cannot check" in problems[0]
