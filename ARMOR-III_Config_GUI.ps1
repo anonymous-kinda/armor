@@ -1061,6 +1061,21 @@ function Save-StateFromUI {
             Show-ErrorBox "$r repository ID must be a number, or numbers separated by commas such as 2, 9 (got '$repo')." "Validation Error"
             return $false
         }
+        if ($repo -ne "") {
+            # ConfigProvider.split_repository_ids() refuses a repeated id at run time and
+            # compares by value ("02" is "2"), so refuse it here before it is saved.
+            $seenRepoIds = @{}
+            foreach ($token in ($repo -split ',')) {
+                $id = $token.Trim().TrimStart('0')
+                if ($id -eq "") { $id = "0" }
+                if ($seenRepoIds.ContainsKey($id)) {
+                    Show-ErrorBox ("$r repository ID lists repository $id more than once (got '$repo'). " +
+                        "Each repository may appear only once - the pipeline refuses a repeated id.") "Validation Error"
+                    return $false
+                }
+                $seenRepoIds[$id] = $true
+            }
+        }
         $groups = @{}
         foreach ($g in @('workstation', 'server', 'pre_q_workstation', 'pre_q_server')) {
             $name = Get-ControlText "sg.$r.$g"
@@ -1102,8 +1117,8 @@ function Save-StateFromUI {
     $c = Set-TomlValue -Content $c -Section "quarantine.exemptions" -Key "vip_types"       -Literal (Format-TomlArray $vipTypes)
 
     foreach ($r in $global:REGIONS) {
-        # repository_id stays a quoted string - ConfigProvider.get_repository_ids() hands it
-        # straight to the Tenable client, which expects the string form it has today.
+        # repository_id stays a quoted string ("2" or "2, 9"): ConfigProvider.get_repository_ids()
+        # parses it into a list of ids (split_repository_ids) - keep the string form it reads.
         $c = Set-TomlValue -Content $c -Section "regions.$r" -Key "tenable_url"   -Literal (Format-TomlString $regionValues[$r].Url)
         $c = Set-TomlValue -Content $c -Section "regions.$r" -Key "repository_id" -Literal (Format-TomlString $regionValues[$r].Repo)
         foreach ($g in @('workstation', 'server', 'pre_q_workstation', 'pre_q_server')) {
