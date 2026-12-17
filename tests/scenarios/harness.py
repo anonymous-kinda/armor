@@ -43,6 +43,7 @@ max_systems_per_plugin = 300
 min_system_age = 3
 circuit_breaker_threshold = 50
 infinite_days = 9999
+{quarantine_extra}
 
 [quarantine.severity_thresholds]
 Critical = {{ min = 7, max = 14, quarantine_days = 15, poam = 9999 }}
@@ -137,6 +138,7 @@ class Outcome:
 def run(tmp_path: Path, monkeypatch, domain: Domain, findings: Iterable[Dict[str, Any]] = (), *,
         approved: Iterable[tuple] = (), offline: Iterable[str] = (), repos: str = "2",
         known_repos: Iterable[str] = ("2", "9"), silent_repos: Iterable[str] = (),
+        quarantine_extra: str = "",
         sc_rows: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> Outcome:
     """Run one region the way main.py does, once, and return the outcome."""
     from src.config.provider import ConfigProvider
@@ -156,7 +158,7 @@ def run(tmp_path: Path, monkeypatch, domain: Domain, findings: Iterable[Dict[str
     root = tmp_path / "armor"
     for sub in ("data", "logs", "src/config"):
         (root / sub).mkdir(parents=True, exist_ok=True)
-    (root / "src/config/settings.toml").write_text(SETTINGS.format(repos=repos).strip() + "\n")
+    (root / "src/config/settings.toml").write_text(SETTINGS.format(repos=repos, quarantine_extra=quarantine_extra).strip() + "\n")
     (root / "data/etp_exemptions.csv").write_text("Hostname,PluginID,Justification,Expiration Date\n")
 
     # --- the fake directory, behind the COM layer ----------------------------

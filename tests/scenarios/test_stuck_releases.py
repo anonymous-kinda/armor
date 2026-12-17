@@ -161,17 +161,34 @@ def _reimaged(domain, host, *, old_last_seen_days, old_first_seen=OVERDUE):
     return [old, new]
 
 
+ENABLE_SUPERSESSION = "supersede_stale_agents = true"
+
+
 def test_old_agent_id_does_not_keep_a_reimaged_host_quarantined(tmp_path, monkeypatch):
     """After a re-image the old agent's findings stay in Tenable frozen at their last
-    scan. They can never be rescanned, so they must not hold the host."""
+    scan. They can never be rescanned, so they must not hold the host. (Supersession is
+    a switch on the hardened branch, shipped off; this runs with it on.)"""
     domain = new_domain("sticky")
     domain.add_computer("reimg01")
     domain.put_member("ENT_Quarantined_WS_Systems", "reimg01")
     out = run(tmp_path, monkeypatch, domain,
               findings=_reimaged(domain, "reimg01", old_last_seen_days=OVERDUE - 5),
-              approved=[("reimg01.corp.example.com", APPROVED_PLUGIN)])
+              approved=[("reimg01.corp.example.com", APPROVED_PLUGIN)],
+              quarantine_extra=ENABLE_SUPERSESSION)
     assert out.success, out.reason()
     assert not out.in_any_quarantine_group("reimg01"), "held in quarantine by the retired agent identity"
+
+
+def test_shipped_default_keeps_the_old_behaviour_until_supersession_is_enabled(tmp_path, monkeypatch):
+    """[control] Documents the default: with the switch off the retired identity still
+    holds the host. If the default is ever flipped, change this test on purpose."""
+    domain = new_domain("sticky")
+    domain.add_computer("reimg02")
+    domain.put_member("ENT_Quarantined_WS_Systems", "reimg02")
+    out = run(tmp_path, monkeypatch, domain,
+              findings=_reimaged(domain, "reimg02", old_last_seen_days=OVERDUE - 5),
+              approved=[("reimg02.corp.example.com", APPROVED_PLUGIN)])
+    assert out.in_group("workstation", "reimg02")
 
 
 def test_control_two_live_agents_keep_the_host_quarantined(tmp_path, monkeypatch):
@@ -182,7 +199,8 @@ def test_control_two_live_agents_keep_the_host_quarantined(tmp_path, monkeypatch
     domain.put_member("ENT_Quarantined_WS_Systems", "live01")
     out = run(tmp_path, monkeypatch, domain,
               findings=_reimaged(domain, "live01", old_last_seen_days=0),
-              approved=[("live01.corp.example.com", APPROVED_PLUGIN)])
+              approved=[("live01.corp.example.com", APPROVED_PLUGIN)],
+              quarantine_extra=ENABLE_SUPERSESSION)
     assert out.in_group("workstation", "live01"), "an overdue approved finding on a live agent was released"
 
 
