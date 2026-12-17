@@ -140,7 +140,7 @@ Extra arguments such as `--debug` pass to `main.py`. Exit 0 is clean,
 
 Run `utils` verifiers by pointing them at the sandbox only if their path options allow; otherwise read the files above.
 
-Optional top-level `extra_allowed = ["..."]` in `fakes.toml` widens the allow-list (e.g. a spare fake group); `build` does not use it. A sandbox on a UNC path or a path containing `'` is refused.
+Optional top-level `extra_allowed = ["..."]` in `fakes.toml` widens the allow-list (e.g. a spare fake group); `build` does not use it. A sandbox on a UNC path or a path containing `'` is refused by `build` before anything is created.
 
 ## 6. Undo
 

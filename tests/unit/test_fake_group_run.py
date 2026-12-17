@@ -173,6 +173,48 @@ def test_preflight_refuses_approve_pending_true(install):
     assert any("approve_pending" in p for p in F.preflight(sb, "CON", fakes, src))
 
 
+@pytest.mark.parametrize("value", ['true', '"true"', '1'])
+def test_preflight_refuses_any_truthy_approve_pending(install, value):
+    # The provider's own reading is not what matters here: anything but a plain
+    # false/absent might be honoured by some code path, so the sandbox refuses it.
+    src, fakes, sb = install
+    F.build_sandbox(src, sb, "CON", fakes)
+    s = sb / "src" / "config" / "settings.toml"
+    s.write_text(s.read_text() + f"\n[authorization.CON]\napprove_pending = {value}\n")
+    assert any("approve_pending" in p for p in F.preflight(sb, "CON", fakes, src))
+
+
+@pytest.mark.parametrize("tail", ["\n[authorization.CON]\napprove_pending = false\n", "\n[authorization.CON]\n", ""])
+def test_preflight_accepts_false_or_absent_approve_pending(install, tail):
+    src, fakes, sb = install
+    F.build_sandbox(src, sb, "CON", fakes)
+    s = sb / "src" / "config" / "settings.toml"
+    s.write_text(s.read_text() + tail)
+    assert not any("approve_pending" in p for p in F.preflight(sb, "CON", fakes, src))
+
+
+@pytest.mark.parametrize("name", ["armor'fake", "it's"])
+def test_build_refuses_sandbox_path_with_quote_before_creating_anything(install, name):
+    src, fakes, sb = install
+    target = sb.parent / name / "sb"
+    with pytest.raises(F.PreflightError, match="'"):
+        F.build_sandbox(src, target, "CON", fakes)
+    assert not (sb.parent / name).exists()
+
+
+@pytest.mark.parametrize("unc", ["\\\\fileserver.example.test\\share\\sb", "//fileserver.example.test/share/sb"])
+def test_build_refuses_unc_sandbox_before_creating_anything(install, unc, monkeypatch):
+    src, fakes, _ = install
+    made = []
+    # Recorded, never performed: off Windows "\\\\host\\share" is a relative path and
+    # "//host" is the filesystem root, so a regression must not create either.
+    monkeypatch.setattr(F.shutil, "copytree", lambda *a, **k: made.append(a))
+    monkeypatch.setattr(Path, "mkdir", lambda self, *a, **k: made.append(self))
+    with pytest.raises(F.PreflightError, match="UNC"):
+        F.build_sandbox(src, Path(unc), "CON", fakes)
+    assert made == []
+
+
 def test_probe_refuses_when_provider_resolves_elsewhere(install, tmp_path, monkeypatch):
     src, fakes, sb = install
     F.build_sandbox(src, sb, "CON", fakes)
