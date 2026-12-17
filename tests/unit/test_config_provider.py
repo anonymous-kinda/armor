@@ -155,3 +155,32 @@ def test_squire_windows_destinations_are_never_joined_to_base_path(
 
     assert str(path.parent) == expected_parent
     assert tmp_path.as_posix() not in path.as_posix()
+
+
+def _provider_with_repository_id(tmp_path, value_literal):
+    settings = tmp_path / "settings.toml"
+    settings.write_text(f'[regions.CON]\nrepository_id = {value_literal}\n', encoding="utf-8")
+    return ConfigProvider(config_path=settings)
+
+
+@pytest.mark.parametrize("literal, expected", [
+    ('"2"', ["2"]),
+    ('"2, 9"', ["2", "9"]),
+    ('"2,9"', ["2", "9"]),
+    ('"02, 9"', ["2", "9"]),
+    ('2', ["2"]),
+])
+def test_repository_ids_accept_one_or_several(tmp_path, literal, expected):
+    assert _provider_with_repository_id(tmp_path, literal).get_repository_ids("CON") == expected
+
+
+@pytest.mark.parametrize("literal", ['""', '"2,,9"', '"2, x"', '"2, 2"', 'true', '[2, 9]'])
+def test_malformed_repository_id_raises_for_the_region_run(tmp_path, literal):
+    provider = _provider_with_repository_id(tmp_path, literal)
+    with pytest.raises(ValueError):
+        provider.get_repository_ids("CON")
+
+
+def test_repository_ids_missing_region_raises(tmp_path):
+    with pytest.raises(ValueError):
+        _provider_with_repository_id(tmp_path, '"2"').get_repository_ids("EUR")

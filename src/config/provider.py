@@ -40,6 +40,10 @@ class QuarantineConfig:
     # machine appears. OFF = report only (see AssetInventory).
     supersede_stale_agents: bool = False
 
+
+_REPOSITORY_ID_PATTERN = re.compile(r"[0-9]+")
+
+
 class ConfigProvider:
     """
     Centralized configuration provider.
@@ -264,13 +268,55 @@ class ConfigProvider:
         """Get the AD attribute used for VIP identification"""
         return self._raw_config.get("ad", {}).get("vip_extension_attribute", "extensionAttribute7")
     
-    def get_repository_id(self, region: str) -> str:
-        """Get Tenable repository ID for the specified region"""
-        region_conf = self._raw_config.get("regions", {}).get(region,{})
-        repo_id = region_conf.get("repository_id")
-        if not repo_id:
+    @staticmethod
+    def split_repository_ids(raw: object, where: str) -> List[str]:
+        """Parse the repository_id grammar: one id, or several separated by commas.
+
+        "2" and "2, 9" are valid (whitespace around an id is ignored); a bare
+        TOML int is accepted because it worked before several were allowed.
+        Returns the ids as strings, normalised (so "02" is "2"), in the order
+        written - that order is the order they are sent to Tenable.sc.
+
+        RAISES ValueError naming `where` on anything else - an empty entry, a
+        non-number, a repeat, or a non-string. A mistyped id is not a cosmetic
+        problem: it asks Tenable.sc for a repository that does not exist, or
+        quietly drops a real one from the fetch, and every host only that
+        repository reports then reads as remediated and is released. Public
+        because the utils/ tools take the same value on the command line and
+        must not accept an override that settings.toml would reject.
+        """
+        # bool is an int subclass, so `repository_id = true` would otherwise read as 1.
+        if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+            raise ValueError(
+                f'{where} must be a repository id or a comma-separated string of ids '
+                f'such as "2, 9", got {raw!r}'
+            )
+        ids: List[str] = []
+        for token in str(raw).split(","):
+            token = token.strip()
+            if not _REPOSITORY_ID_PATTERN.fullmatch(token):
+                raise ValueError(
+                    f'{where} entry {token!r} is not a numeric repository id '
+                    '(expected one id, or several separated by commas, e.g. "2, 9")'
+                )
+            repository_id = str(int(token))
+            if repository_id in ids:
+                raise ValueError(f"{where} lists repository {repository_id} more than once")
+            ids.append(repository_id)
+        return ids
+
+    def get_repository_ids(self, region: str) -> List[str]:
+        """Tenable repository IDs for a region, in the order configured.
+
+        repository_id is one id or several, comma-separated ("2, 9"). Validated
+        here, when the region is actually run, so a malformed value for another
+        region cannot stop this one. Raises ValueError if the region has none.
+        """
+        region_conf = self._raw_config.get("regions", {}).get(region, {})
+        raw = region_conf.get("repository_id")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
             raise ValueError(f"No repository_id configured for region {region}")
-        return repo_id
+        return self.split_repository_ids(raw, f"[regions.{region}].repository_id")
 
     def _get_region_url(self, region: str) -> str:
         """[regions.<region>].tenable_url from settings.toml, or "" if unset."""

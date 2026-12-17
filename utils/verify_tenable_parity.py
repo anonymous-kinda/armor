@@ -109,7 +109,7 @@ def _fetch(args, art: Artifacts, report: CheckReport) -> Tuple[List[Dict[str, An
     report.stats["repository id"] = repo_id
 
     sc = TenableSC(url, access_key=access_key, secret_key=secret_key)
-    query = [("repository", "=", [{"id": repo_id}]), ("severity", "=", "1,2,3,4")]
+    query = [("repository", "=", [{"id": r.strip()} for r in str(repo_id).split(",")]), ("severity", "=", "1,2,3,4")]
 
     rows: List[Dict[str, Any]] = []
     total: Optional[int] = None

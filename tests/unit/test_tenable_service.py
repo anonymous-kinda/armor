@@ -61,7 +61,7 @@ def test_get_vulnerabilities_returns_records(tenable_service, mock_sc_class):
         'totalRecords': '2',
     }
 
-    results = tenable_service.get_vulnerabilities(repository_id="1")
+    results = tenable_service.get_vulnerabilities(repository_ids=["1"])
 
     assert len(results) == 2
     assert isinstance(results[0], VulnRecord)
@@ -92,7 +92,7 @@ def test_get_vulnerabilities_parallel_fetch(tenable_service, mock_sc_class):
         lambda *filters, **kw: _page_response(kw['offset'], kw['limit'], total)
     )
 
-    results = tenable_service.get_vulnerabilities(repository_id="1")
+    results = tenable_service.get_vulnerabilities(repository_ids=["1"])
 
     assert len(results) == total
     assert mock_sc_instance.analysis.vulns.call_count == 3
@@ -124,7 +124,7 @@ def test_get_vulnerabilities_missing_total_falls_back_to_serial(tenable_service,
     mock_sc_instance.analysis.vulns.side_effect = side_effect
 
     with patch('src.services.tenable_service.concurrent.futures.ThreadPoolExecutor') as mock_tpe:
-        results = tenable_service.get_vulnerabilities(repository_id="1")
+        results = tenable_service.get_vulnerabilities(repository_ids=["1"])
         mock_tpe.assert_not_called()
 
     assert len(results) == total
@@ -153,7 +153,7 @@ def test_get_vulnerabilities_small_shortfall_degrades_not_raises(tenable_service
     mock_sc_instance.analysis.vulns.side_effect = side_effect
 
     with caplog.at_level(logging.ERROR, logger='src.services.tenable_service'):
-        results = tenable_service.get_vulnerabilities(repository_id="1")
+        results = tenable_service.get_vulnerabilities(repository_ids=["1"])
 
     # The run proceeds with whatever was actually retrieved, not aborted.
     assert len(results) == total - missing
@@ -188,7 +188,7 @@ def test_get_vulnerabilities_catastrophic_shortfall_raises(tenable_service, mock
     mock_sc_instance.analysis.vulns.side_effect = side_effect
 
     with pytest.raises(RuntimeError, match="total records"):
-        tenable_service.get_vulnerabilities(repository_id="1")
+        tenable_service.get_vulnerabilities(repository_ids=["1"])
 
 
 def test_get_vulnerabilities_batch_failure_propagates(tenable_service, mock_sc_class):
@@ -208,7 +208,7 @@ def test_get_vulnerabilities_batch_failure_propagates(tenable_service, mock_sc_c
     mock_sc_instance.analysis.vulns.side_effect = side_effect
 
     with pytest.raises(Exception):
-        tenable_service.get_vulnerabilities(repository_id="1")
+        tenable_service.get_vulnerabilities(repository_ids=["1"])
 
 
 def test_get_vulnerabilities_handles_error(tenable_service, mock_sc_class):
@@ -217,7 +217,7 @@ def test_get_vulnerabilities_handles_error(tenable_service, mock_sc_class):
     mock_sc_instance.analysis.vulns.side_effect = Exception("Connection failed")
 
     with pytest.raises(Exception):
-        tenable_service.get_vulnerabilities(repository_id="1")
+        tenable_service.get_vulnerabilities(repository_ids=["1"])
 
 
 def test_unparseable_records_are_dropped_loudly_not_silently(tenable_service, mock_sc_class, caplog):
@@ -234,7 +234,7 @@ def test_unparseable_records_are_dropped_loudly_not_silently(tenable_service, mo
     }
 
     with caplog.at_level(logging.ERROR, logger='src.services.tenable_service'):
-        results = tenable_service.get_vulnerabilities(repository_id="1")
+        results = tenable_service.get_vulnerabilities(repository_ids=["1"])
 
     # The good record still comes back - the fetch is not aborted
     assert len(results) == 1
@@ -260,12 +260,98 @@ def test_all_records_unparseable_raises(tenable_service, mock_sc_class):
     }
 
     with pytest.raises(RuntimeError, match="refusing to continue with an empty inventory"):
-        tenable_service.get_vulnerabilities(repository_id="1")
+        tenable_service.get_vulnerabilities(repository_ids=["1"])
 
 
 def test_clean_fetch_leaves_the_run_undegraded(tenable_service, mock_sc_class):
     mock_sc_class.return_value.analysis.vulns.return_value = _page_response(0, PAGE_SIZE, 3)
 
-    tenable_service.get_vulnerabilities(repository_id="1")
+    tenable_service.get_vulnerabilities(repository_ids=["1"])
 
     assert get_run_status().is_degraded is False
+
+
+# --- several repositories per region -----------------------------------------
+
+def _repo_item(plugin_id, repo_id):
+    return {'pluginID': str(plugin_id), 'severity': {'id': '1'},
+            'dnsName': f'host{plugin_id}.corp', 'firstSeen': '1600000000',
+            'repository': {'id': str(repo_id), 'name': f'repo{repo_id}'}}
+
+
+def _one_page(mock_sc_class, items):
+    mock_sc_class.return_value.analysis.vulns.return_value = {
+        'results': items, 'totalRecords': str(len(items))}
+
+
+def test_several_repositories_go_in_one_filter(tenable_service, mock_sc_class):
+    """pyTenable keeps one filter per name: a second 'repository' tuple would
+    silently replace the first and fetch only one repository."""
+    _one_page(mock_sc_class, [_repo_item(1, 2), _repo_item(2, 9)])
+
+    tenable_service.get_vulnerabilities(repository_ids=["2", "9"])
+
+    filters = mock_sc_class.return_value.analysis.vulns.call_args.args
+    repo_filters = [f for f in filters if f[0] == 'repository']
+    assert repo_filters == [('repository', '=', [{'id': '2'}, {'id': '9'}])]
+
+
+def test_a_silent_repository_raises(tenable_service, mock_sc_class):
+    """Repository 9 returns nothing while 2 fills the page: its hosts would
+    read as remediated and be released, so the run must refuse."""
+    _one_page(mock_sc_class, [_repo_item(1, 2), _repo_item(2, 2)])
+
+    with pytest.raises(RuntimeError, match="repository 9"):
+        tenable_service.get_vulnerabilities(repository_ids=["2", "9"])
+
+
+def test_a_single_repository_returning_nothing_raises(tenable_service, mock_sc_class):
+    _one_page(mock_sc_class, [])
+
+    with pytest.raises(RuntimeError, match="repository 2"):
+        tenable_service.get_vulnerabilities(repository_ids=["2"])
+
+
+def test_every_repository_answering_is_accepted(tenable_service, mock_sc_class):
+    _one_page(mock_sc_class, [_repo_item(1, 2), _repo_item(2, 9)])
+
+    assert len(tenable_service.get_vulnerabilities(repository_ids=["2", "9"])) == 2
+
+
+def test_findings_that_name_no_repository_warn_and_continue(tenable_service, mock_sc_class, caplog):
+    """If the payload carries no repository field there is nothing to verify."""
+    _one_page(mock_sc_class, [{'pluginID': '1', 'severity': {'id': '1'},
+                               'dnsName': 'h.corp', 'firstSeen': '1600000000'}])
+
+    with caplog.at_level(logging.WARNING):
+        assert len(tenable_service.get_vulnerabilities(repository_ids=["2", "9"])) == 1
+    assert "cannot verify every repository answered" in caplog.text
+
+
+def test_a_bare_string_of_repositories_is_refused(tenable_service):
+    """"29" would iterate into repositories 2 and 9."""
+    with pytest.raises(TypeError):
+        tenable_service.get_vulnerabilities(repository_ids="29")
+
+
+def test_no_repositories_is_refused(tenable_service):
+    with pytest.raises(ValueError):
+        tenable_service.get_vulnerabilities(repository_ids=[])
+
+
+def test_a_repository_whose_findings_all_fail_to_parse_raises(tenable_service, mock_sc_class):
+    bad = _repo_item(9, 9)
+    del bad['firstSeen']  # first_seen drives the clock, so a missing one drops the record
+    _one_page(mock_sc_class, [_repo_item(1, 2), bad])
+
+    with pytest.raises(RuntimeError, match="repository 9"):
+        tenable_service.get_vulnerabilities(repository_ids=["2", "9"])
+
+
+def test_records_without_a_repository_do_not_hide_a_silent_one(tenable_service, mock_sc_class):
+    nameless = {'pluginID': '5', 'severity': {'id': '1'}, 'dnsName': 'h5.corp',
+                'firstSeen': '1600000000'}
+    _one_page(mock_sc_class, [_repo_item(1, 2), nameless])
+
+    with pytest.raises(RuntimeError, match="repository 9"):
+        tenable_service.get_vulnerabilities(repository_ids=["2", "9"])
