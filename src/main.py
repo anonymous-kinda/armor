@@ -100,13 +100,10 @@ def main():
             tenable_service = TenableService(creds['url'], creds['access_key'], creds['secret_key'])
 
         # 3. AD Service (single forest - one generic service instance)
-        ad_service = ADService(config_provider=config)
+        ad_service = ADService(config_provider=config, region=region)
 
         # 4. Pipeline
-        repository_id = config.get_repository_id(region)
-        if not repository_id:
-            logger.error(f"No repository_id configured for region {region}")
-            raise ValueError(f"Missing repository_id for region {region}")
+        repository_ids = config.get_repository_ids(region)
 
         pipeline = Pipeline(
             config=config,
@@ -116,7 +113,7 @@ def main():
             audit=audit,
             circuit_breaker=circuit,
             export_path=config.get_export_path(region),
-            repository_id=repository_id,
+            repository_ids=repository_ids,
             region=region
         )
 

@@ -11,6 +11,11 @@ logger = logging.getLogger(__name__)
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 
+# A domain controller FQDN (or bare host name): letters, digits, dots, hyphens.
+# Deliberately rejects "LDAP://", "/", "\\", ":port" and whitespace - the value is
+# spliced straight into an ADsPath (LDAP://<dc>/<dn>).
+_DC_HOST_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
+
 # Fallback for [quarantine].virtual_host_pattern, defined in src/utils/
 # host_identity.py and re-exported here so `from src.config.provider import
 # DEFAULT_VIRTUAL_HOST_PATTERN` keeps working. AssetInventory needs the same
@@ -36,6 +41,13 @@ class QuarantineConfig:
     # machines, whose Tenable UUID is replaced with a synthetic key. See
     # settings.toml for the rationale and the tuning note.
     virtual_host_pattern: str = DEFAULT_VIRTUAL_HOST_PATTERN
+    # Retire a stale Tenable agent identity when a newer one for the same
+    # machine appears. OFF = report only (see AssetInventory).
+    supersede_stale_agents: bool = False
+
+
+_REPOSITORY_ID_PATTERN = re.compile(r"[0-9]+")
+
 
 class ConfigProvider:
     """
@@ -55,6 +67,7 @@ class ConfigProvider:
 
         self._system_config = SystemConfig()
         self._quarantine_config = QuarantineConfig()
+        self._domain_controllers: Dict[str, List[str]] = {}
         self._raw_config = {}
         # Compiled once here so the accessor never compiles per call and so a
         # missing settings.toml - where load() returns early - still leaves a
@@ -126,8 +139,23 @@ class ConfigProvider:
                 self._quarantine_config.virtual_host_pattern, re.IGNORECASE
             )
             
+            # Strict bool: the string "false" would be truthy, and a decision
+            # that changes what is quarantined must not hinge on a typo.
+            supersede = q_conf.get("supersede_stale_agents", False)
+            if not isinstance(supersede, bool):
+                raise ValueError(
+                    "[quarantine].supersede_stale_agents must be true or false, "
+                    f"got {supersede!r}"
+                )
+            self._quarantine_config.supersede_stale_agents = supersede
+
             # Exemptions
             self._quarantine_config.exemptions = q_conf.get("exemptions", {})
+
+            # Per-region domain controllers (validated, raises on malformed)
+            self._domain_controllers = self._parse_domain_controllers(
+                self._raw_config.get("regions", {})
+            )
             
             logger.info("Loaded configuration from settings.toml")
             
@@ -251,13 +279,55 @@ class ConfigProvider:
         """Get the AD attribute used for VIP identification"""
         return self._raw_config.get("ad", {}).get("vip_extension_attribute", "extensionAttribute7")
     
-    def get_repository_id(self, region: str) -> str:
-        """Get Tenable repository ID for the specified region"""
-        region_conf = self._raw_config.get("regions", {}).get(region,{})
-        repo_id = region_conf.get("repository_id")
-        if not repo_id:
+    @staticmethod
+    def split_repository_ids(raw: object, where: str) -> List[str]:
+        """Parse the repository_id grammar: one id, or several separated by commas.
+
+        "2" and "2, 9" are valid (whitespace around an id is ignored); a bare
+        TOML int is accepted because it worked before several were allowed.
+        Returns the ids as strings, normalised (so "02" is "2"), in the order
+        written - that order is the order they are sent to Tenable.sc.
+
+        RAISES ValueError naming `where` on anything else - an empty entry, a
+        non-number, a repeat, or a non-string. A mistyped id is not a cosmetic
+        problem: it asks Tenable.sc for a repository that does not exist, or
+        quietly drops a real one from the fetch, and every host only that
+        repository reports then reads as remediated and is released. Public
+        because the utils/ tools take the same value on the command line and
+        must not accept an override that settings.toml would reject.
+        """
+        # bool is an int subclass, so `repository_id = true` would otherwise read as 1.
+        if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+            raise ValueError(
+                f'{where} must be a repository id or a comma-separated string of ids '
+                f'such as "2, 9", got {raw!r}'
+            )
+        ids: List[str] = []
+        for token in str(raw).split(","):
+            token = token.strip()
+            if not _REPOSITORY_ID_PATTERN.fullmatch(token):
+                raise ValueError(
+                    f'{where} entry {token!r} is not a numeric repository id '
+                    '(expected one id, or several separated by commas, e.g. "2, 9")'
+                )
+            repository_id = str(int(token))
+            if repository_id in ids:
+                raise ValueError(f"{where} lists repository {repository_id} more than once")
+            ids.append(repository_id)
+        return ids
+
+    def get_repository_ids(self, region: str) -> List[str]:
+        """Tenable repository IDs for a region, in the order configured.
+
+        repository_id is one id or several, comma-separated ("2, 9"). Validated
+        here, when the region is actually run, so a malformed value for another
+        region cannot stop this one. Raises ValueError if the region has none.
+        """
+        region_conf = self._raw_config.get("regions", {}).get(region, {})
+        raw = region_conf.get("repository_id")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
             raise ValueError(f"No repository_id configured for region {region}")
-        return repo_id
+        return self.split_repository_ids(raw, f"[regions.{region}].repository_id")
 
     def _get_region_url(self, region: str) -> str:
         """[regions.<region>].tenable_url from settings.toml, or "" if unset."""
@@ -288,6 +358,11 @@ class ConfigProvider:
             return self._quarantine_config.exemptions.get("vip_types", [])
         return []
 
+    def get_supersede_stale_agents(self) -> bool:
+        """True when a stale Tenable agent identity is removed; False (default)
+        means it is only reported. Validated as a real bool at load()."""
+        return self._quarantine_config.supersede_stale_agents
+
     def get_virtual_host_pattern(self) -> Pattern[str]:
         """Compiled, case-insensitive pattern identifying virtual machines by
         dns_name (see AssetInventory.build_inventory). Already validated at
@@ -304,6 +379,46 @@ class ConfigProvider:
         """Get security group names for a region"""
         region_conf = self._raw_config.get("regions", {}).get(region, {})
         return region_conf.get("security_groups", {})
+
+    @staticmethod
+    def _parse_domain_controllers(regions_conf: dict) -> Dict[str, List[str]]:
+        """Validate every [regions.<R>].domain_controllers and return stripped values.
+
+        Absent means []. Anything malformed RAISES ValueError naming the region
+        and the value: the entries are spliced into ADsPaths, so a bad one that
+        was ignored would quietly turn into serverless binding - the very
+        behaviour pinning exists to remove.
+        """
+        parsed: Dict[str, List[str]] = {}
+        for region, region_conf in regions_conf.items():
+            if not isinstance(region_conf, dict) or "domain_controllers" not in region_conf:
+                continue
+            raw = region_conf["domain_controllers"]
+            if not isinstance(raw, list):
+                raise ValueError(
+                    f"[regions.{region}].domain_controllers must be a list of host names, got {raw!r}"
+                )
+            hosts: List[str] = []
+            for entry in raw:
+                host = entry.strip() if isinstance(entry, str) else None
+                if not host or not _DC_HOST_PATTERN.match(host):
+                    raise ValueError(
+                        f"[regions.{region}].domain_controllers entry {entry!r} is not a bare "
+                        "domain controller FQDN (no LDAP:// prefix, port, path or spaces)"
+                    )
+                hosts.append(host)
+            parsed[region] = hosts
+        return parsed
+
+    def get_domain_controllers(self, region: str) -> List[str]:
+        """Domain controller FQDNs for a region, in priority order ([] if none).
+
+        Validated strictly at load (see _parse_domain_controllers) because each
+        value is spliced into ADsPaths. A domain name given instead of a DC is
+        not caught here; it is caught later when the selector pins to the
+        RootDSE dnsHostName. Returns a copy so callers cannot mutate config.
+        """
+        return list(self._domain_controllers.get(region, []))
 
     def should_approve_pending(self, region: str) -> bool:
         """Check if approval is pending for the region."""

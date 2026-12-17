@@ -56,6 +56,15 @@ infinite_days = 9999
 # sibling VMs, a false positive is the only host reporting it.
 virtual_host_pattern = '\.(vw|vd)\.|(vw|vd)\d'
 
+# Agent-identity supersession. A re-image gives the Tenable agent a new UUID,
+# while Tenable keeps returning the old UUID's frozen findings, which keep the
+# host quarantined. true = remove the old identity when a newer one for the same
+# machine (same AD name, corroborating FQDN/NetBIOS/MAC/IP, old one stopped
+# reporting before the new one appeared) is in the same read. false (default) =
+# change nothing; only log and export which records WOULD have been removed
+# (would_supersede_identities). Must be a real boolean.
+supersede_stale_agents = false
+
 [quarantine.severity_thresholds]
 # Format: { min = int, max = int, quarantine_days = int, poam = int }
 # min: Days before appearing in reports (e.g. 7)

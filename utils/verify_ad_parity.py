@@ -81,7 +81,7 @@ def _connect(art: Artifacts):
     from src.config.provider import ConfigProvider       # noqa: PLC0415
     from src.services.ad_service import ADService        # noqa: PLC0415
     config = ConfigProvider(config_path=art.settings_path, base_path=art.base)
-    return ADService(config_provider=config)
+    return ADService(config_provider=config, region=art.region)
 
 
 # ---------------------------------------------------------------------------

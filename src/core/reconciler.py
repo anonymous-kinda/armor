@@ -139,45 +139,87 @@ class QuarantineReconciler:
             # actually contains it, rather than guessing.
             return host in current_q_srv or host in current_pre_q_srv
 
-        def _build_action(host: str, action: str, group_type: str) -> ActionItem:
+        def _reason(host: str) -> str:
+            return f"Target Phase: {target_phases.get(host, LifecyclePhase.COMPLIANT).name}"
+
+        def _log_action(item: ActionItem) -> None:
+            logger.debug(
+                "Action item: %s %s %s -> group=%s (server=%s, require_online=%s, reason=%s)",
+                item.dns_name, item.action, item.group_type, item.group_name,
+                item.is_server, item.require_online, item.reason,
+            )
+
+        def _build_add(host: str, group_type: str) -> ActionItem:
             is_server = _is_server(host)
             if group_type == "QUARANTINE":
                 g_key = "server" if is_server else "workstation"
-                # Only releasing a system requires it to answer online first (S-02);
-                # adding it to Quarantine is a directory-only change and must proceed
-                # even if the host is offline/unreachable.
-                require_online = (action == "REMOVE")
             else:
                 g_key = "pre_q_server" if is_server else "pre_q_workstation"
-                require_online = False
-
-            g_name = security_groups.get(g_key, "")
-            reason = f"Target Phase: {target_phases.get(host, LifecyclePhase.COMPLIANT).name}"
-
-            logger.debug(
-                "Action item: %s %s %s -> group=%s (server=%s, require_online=%s, reason=%s)",
-                host, action, group_type, g_name, is_server, require_online, reason,
-            )
-
-            return ActionItem(
+            # Adding to Quarantine is a directory-only change and must proceed even if
+            # the host is offline/unreachable; only releasing it is online-gated (S-02).
+            item = ActionItem(
                 dns_name=host,
-                action=action,
+                action="ADD",
                 group_type=group_type,
-                group_name=g_name,
+                group_name=security_groups.get(g_key, ""),
                 is_server=is_server,
-                require_online=require_online,
-                reason=reason,
+                require_online=False,
+                reason=_reason(host),
             )
+            _log_action(item)
+            return item
+
+        # Per tier: the (group key, roster) pairs in a fixed order, so the plan is
+        # deterministic. A REMOVE is aimed by roster membership, not by classification:
+        # a host filed in the other group of its tier, or in both, must be removed from
+        # the group that actually holds it (aiming at the wrong one makes AD answer
+        # 0x80072035 on every run while the real membership stays).
+        tier_rosters = {
+            "QUARANTINE": (("server", current_q_srv), ("workstation", current_q_ws)),
+            "PRE_QUARANTINE": (("pre_q_server", current_pre_q_srv), ("pre_q_workstation", current_pre_q_ws)),
+        }
+
+        def _build_removes(host: str, group_type: str) -> List[ActionItem]:
+            items: List[ActionItem] = []
+            seen_groups: Set[str] = set()
+            for g_key, roster in tier_rosters[group_type]:
+                if host not in roster:
+                    continue
+                g_name = security_groups.get(g_key, "")
+                # Two keys mapped to one group name are one membership: removing it
+                # twice would fail the second time.
+                if g_name in seen_groups:
+                    continue
+                seen_groups.add(g_name)
+                item = ActionItem(
+                    dns_name=host,
+                    action="REMOVE",
+                    group_type=group_type,
+                    group_name=g_name,
+                    is_server=g_key in ("server", "pre_q_server"),
+                    # Only releasing from Quarantine requires the host to answer first
+                    # (S-02); the lesser tier costs nothing to release while unreachable.
+                    require_online=(group_type == "QUARANTINE"),
+                    reason=_reason(host),
+                )
+                _log_action(item)
+                items.append(item)
+            if len(items) > 1:
+                logger.warning(
+                    "Host is a member of both groups of one tier",
+                    extra={"host": host, "group_type": group_type, "groups": [i.group_name for i in items]},
+                )
+            return items
 
         plan = ReconciliationPlan()
-        for host in q_to_add:
-            plan.quarantine_adds.append(_build_action(host, "ADD", "QUARANTINE"))
-        for host in q_to_remove:
-            plan.quarantine_removals.append(_build_action(host, "REMOVE", "QUARANTINE"))
-        for host in pre_q_to_add:
-            plan.pre_quarantine_adds.append(_build_action(host, "ADD", "PRE_QUARANTINE"))
-        for host in pre_q_to_remove:
-            plan.pre_quarantine_removals.append(_build_action(host, "REMOVE", "PRE_QUARANTINE"))
+        for host in sorted(q_to_add):
+            plan.quarantine_adds.append(_build_add(host, "QUARANTINE"))
+        for host in sorted(q_to_remove):
+            plan.quarantine_removals.extend(_build_removes(host, "QUARANTINE"))
+        for host in sorted(pre_q_to_add):
+            plan.pre_quarantine_adds.append(_build_add(host, "PRE_QUARANTINE"))
+        for host in sorted(pre_q_to_remove):
+            plan.pre_quarantine_removals.extend(_build_removes(host, "PRE_QUARANTINE"))
 
         logger.info(
             "Reconciliation plan: %d actions (%d Q add, %d Q remove, %d PreQ add, %d PreQ remove)",

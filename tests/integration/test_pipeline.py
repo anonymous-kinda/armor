@@ -84,7 +84,7 @@ def test_pipeline_execution_flow(mock_components, tmp_path):
     
     # 2. Initialize Pipeline
     export_path = tmp_path / "export.json"
-    pipeline = Pipeline(config, tenable, ad, approvals, audit, circuit_breaker, export_path, repository_id="1", region="CON")
+    pipeline = Pipeline(config, tenable, ad, approvals, audit, circuit_breaker, export_path, repository_ids=["1"], region="CON")
 
     # 3. Execute
     result = pipeline.execute(region="CON")
@@ -139,7 +139,7 @@ def test_pipeline_populates_ad_last_logon(mock_components, tmp_path):
     approvals.is_approved.return_value = False
 
     export_path = tmp_path / "export.json"
-    pipeline = Pipeline(config, tenable, ad, approvals, audit, circuit_breaker, export_path, repository_id="1", region="CON")
+    pipeline = Pipeline(config, tenable, ad, approvals, audit, circuit_breaker, export_path, repository_ids=["1"], region="CON")
 
     result = pipeline.execute(region="CON")
 
@@ -167,7 +167,7 @@ def test_pipeline_ad_last_logon_defaults_empty_when_absent(mock_components, tmp_
     approvals.is_approved.return_value = False
 
     export_path = tmp_path / "export.json"
-    pipeline = Pipeline(config, tenable, ad, approvals, audit, circuit_breaker, export_path, repository_id="1", region="CON")
+    pipeline = Pipeline(config, tenable, ad, approvals, audit, circuit_breaker, export_path, repository_ids=["1"], region="CON")
 
     result = pipeline.execute(region="CON")
 
@@ -185,7 +185,7 @@ def test_pipeline_circuit_breaker_disabled(mock_components, tmp_path):
 
     tenable.get_vulnerabilities.return_value = []
 
-    pipeline = Pipeline(config, tenable, ad, approvals, audit, circuit_breaker, tmp_path / "exp.json", repository_id="1", region="CON")
+    pipeline = Pipeline(config, tenable, ad, approvals, audit, circuit_breaker, tmp_path / "exp.json", repository_ids=["1"], region="CON")
 
     result = pipeline.execute()
 

@@ -6,7 +6,10 @@ including COM lifecycle management. No caching, no business logic - just the
 wire protocol that ADComputerDirectory and ADGroupService both depend on.
 """
 import logging
+from dataclasses import dataclass
 from typing import Optional, Dict, List, Any
+
+from src.services.domain_controller import DomainControllerSelector, PinnedDomainController
 
 try:
     import win32com.client
@@ -16,6 +19,13 @@ except ImportError:
     # tests that mock this on a non-Windows dev machine), but any code path that
     # actually needs COM will fail naturally when it tries to use it.
     pass
+
+# Separate guard: ADsGetLastError lives in a different pywin32 module, and its
+# absence must only cost the extended-error diagnostics, never COM itself.
+try:
+    from win32com.adsi import adsi as _adsi  # type: ignore[import-untyped]
+except ImportError:
+    _adsi = None
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +50,45 @@ logger = logging.getLogger(__name__)
 # to put it - which is why execute_query goes through a Command object.
 LDAP_PAGE_SIZE = 1000
 LDAP_QUERY_TIMEOUT_SECONDS = 120
+
+
+def escape_filter_value(value: str) -> str:
+    """
+    Escape a value for use inside an LDAP search filter (RFC 4515).
+
+    The backslash goes first: escaping it after the others would re-escape the
+    backslash each of them introduces.
+    """
+    for char, escaped in (("\\", "\\5c"), ("*", "\\2a"), ("(", "\\28"),
+                          (")", "\\29"), ("\x00", "\\00")):
+        value = value.replace(char, escaped)
+    return value
+
+
+@dataclass(frozen=True)
+class AdsiExtendedError:
+    """The provider-specific error behind a generic ADSI com_error."""
+    code: int
+    text: str
+    provider: str
+
+
+def read_adsi_extended_error() -> Optional[AdsiExtendedError]:
+    """
+    Read ADSI's extended error for the failure that just happened.
+
+    ADsGetLastError reads per-thread state, so call this on the failing thread,
+    as the first thing in the except block - before any other ADSI call or
+    uninit_com() can overwrite or discard it. It runs on an error path, so it
+    never raises: no pywin32 ADSI, or no extended error, is just None.
+    """
+    if _adsi is None:
+        return None
+    try:
+        code, text, provider = _adsi.ADsGetLastError()
+        return AdsiExtendedError(code=int(code), text=str(text), provider=str(provider))
+    except Exception:
+        return None
 
 
 def _materialize_field_value(val: Any) -> Any:
@@ -68,8 +117,17 @@ def _materialize_field_value(val: Any) -> Any:
 class LdapQueryExecutor:
     """Executes LDAP queries against Active Directory via ADSI/COM."""
 
-    def __init__(self):
+    def __init__(self, dc_selector: Optional[DomainControllerSelector] = None):
+        """
+        dc_selector=None keeps every bind serverless (any DC the locator picks).
+        With a selector, every ADsPath this executor builds is pinned to the one
+        DC it chooses - see pinned_domain_controller().
+        """
         self._default_naming_context: Optional[str] = None
+        self._dc_selector = dc_selector
+        self._selection_done = False
+        self._pinned: Optional[PinnedDomainController] = None
+        self._selection_error: Optional[Exception] = None
 
     def init_com(self) -> None:
         """Initialize COM for the current thread."""
@@ -79,30 +137,110 @@ class LdapQueryExecutor:
         """Uninitialize COM for the current thread."""
         pythoncom.CoUninitialize()
 
+    def pinned_domain_controller(self) -> Optional[PinnedDomainController]:
+        """
+        The DC every bind is pinned to, or None for serverless binding.
+
+        Selection runs lazily, exactly once per executor. A successful result
+        (None included: the selector chose serverless) is cached, so there is no
+        mid-run failover - a DC that dies mid-run fails the run's reads and the
+        next run selects afresh. A failed selection is remembered and re-raised
+        on every later call: silently binding serverless after the operator's
+        configured DCs all failed is the behaviour that configuration forbids.
+        """
+        if self._dc_selector is None:
+            return None
+        if self._selection_error is not None:
+            raise self._selection_error
+        if not self._selection_done:
+            try:
+                self._pinned = self._dc_selector.select(self.read_root_dse)
+            except Exception as exc:
+                self._selection_error = exc
+                raise
+            self._selection_done = True
+        return self._pinned
+
+    @property
+    def domain_controller(self) -> str:
+        """The pinned DC's name, or "" - never triggers selection, so it is safe
+        to read for logging and reports on any path."""
+        return self._pinned.dns_host_name if self._pinned else ""
+
+    def adspath(self, dn: str) -> str:
+        """
+        The one builder for every ADsPath in the services layer.
+
+        Server-qualified when pinned, serverless otherwise. A raw f"LDAP://{dn}"
+        anywhere else reintroduces the read/write DC race this exists to remove.
+        ADsPath requires '/' in the DN to be backslash-escaped.
+        """
+        escaped = dn.replace("/", "\\/")
+        pinned = self.pinned_domain_controller()
+        if pinned:
+            return f"LDAP://{pinned.dns_host_name}/{escaped}"
+        return f"LDAP://{escaped}"
+
+    def read_root_dse(self, server: Optional[str]) -> Dict[str, Any]:
+        """
+        Read a DC's RootDSE (the serverless one when server is None) as plain
+        Python values. Owns its COM apartment, so it works as a domain controller
+        selector's reader before any query has initialised COM.
+        """
+        path = f"LDAP://{server}/RootDSE" if server else "LDAP://RootDSE"
+        self.init_com()
+        root = None
+        try:
+            root = win32com.client.GetObject(path)
+            try:
+                # Only DC selection needs this, and the selector reads "" as
+                # no_dns_host_name - so an unreadable value must not fail the
+                # serverless naming-context discovery, which never needed it.
+                # `or ""` because str(None) would pin to a host called "None".
+                dns_host_name = str(root.Get("dnsHostName") or "")
+            except Exception:
+                logger.debug("RootDSE dnsHostName unreadable", exc_info=True)
+                dns_host_name = ""
+            default_naming_context = str(root.Get("defaultNamingContext"))
+            try:
+                capabilities: Optional[List[str]] = [
+                    str(c) for c in root.GetEx("supportedCapabilities")]
+            except Exception:
+                # Unreadable is not "writable": the selector decides what None means.
+                logger.debug("RootDSE supportedCapabilities unreadable", exc_info=True)
+                capabilities = None
+            return {
+                "dnsHostName": dns_host_name,
+                "defaultNamingContext": default_naming_context,
+                "supportedCapabilities": capabilities,
+            }
+        finally:
+            # COM lifecycle invariant: drop the interface pointer while this
+            # thread's apartment still exists, i.e. before uninit_com().
+            root = None
+            self.uninit_com()
+
     def get_default_naming_context(self) -> str:
         """
         Get the default naming context (domain DN) via RootDSE.
-        This auto-discovers the domain without explicit configuration.
+        This auto-discovers the domain without explicit configuration; when a DC
+        is pinned its own naming context is used, with no serverless read.
         """
+        pinned = self.pinned_domain_controller()
+        if pinned:
+            return pinned.default_naming_context
         if self._default_naming_context:
             return self._default_naming_context
 
-        root_dse = None
         try:
-            root_dse = win32com.client.GetObject("LDAP://RootDSE")
-            self._default_naming_context = root_dse.Get("defaultNamingContext")
-            logger.info("Auto-discovered AD domain: %s", self._default_naming_context)
-            logger.debug(f"RootDSE Discovery Complete. Context: {self._default_naming_context}")
-            return self._default_naming_context
+            self._default_naming_context = self.read_root_dse(None)["defaultNamingContext"]
         except Exception as e:
-            logger.error("Failed to discover AD domain via RootDSE: %s", str(e), exc_info=True)
+            logger.error("Failed to discover AD domain via RootDSE",
+                         extra={"error": str(e)}, exc_info=True)
             raise
-        finally:
-            # This runs inside execute_query()'s COM apartment (called from
-            # its try block, before CoUninitialize()) - drop the reference
-            # here rather than leaving it to this function's own return, for
-            # the same reason as the rs/conn cleanup there.
-            root_dse = None
+        logger.info("Auto-discovered AD domain",
+                    extra={"default_naming_context": self._default_naming_context})
+        return self._default_naming_context
 
     def _apply_search_preferences(self, cmd: Any) -> None:
         """
@@ -145,14 +283,16 @@ class LdapQueryExecutor:
         Returns:
             List of dictionaries with attribute values
         """
+        # Resolved before init_com(): selecting a DC (or reading the naming
+        # context) has its own COM window, and a selection error must surface
+        # as itself - not as an "AD query failed" from inside this one.
+        base_path = self.adspath(base_dn or self.get_default_naming_context())
+
         self.init_com()
         conn = None
         cmd = None
         rs = None
         try:
-            if not base_dn:
-                base_dn = self.get_default_naming_context()
-
             # Create ADO connection
             conn = win32com.client.Dispatch("ADODB.Connection")
             conn.Provider = "ADsDSOObject"
@@ -160,7 +300,7 @@ class LdapQueryExecutor:
 
             # Build query string
             attr_str = ",".join(attributes)
-            query = f"<LDAP://{base_dn}>;{ldap_filter};{attr_str};subtree"
+            query = f"<{base_path}>;{ldap_filter};{attr_str};subtree"
 
             logger.debug("Executing AD query: %s", query)
 

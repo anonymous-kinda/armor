@@ -15,6 +15,8 @@ import logging
 from typing import Optional, Dict, List, Any
 from src.utils.logging_utils import debug_trace
 
+from src.models.group_membership import RemoveResult
+from src.services.domain_controller import DomainControllerSelector
 from src.services.ldap_query_executor import LdapQueryExecutor
 from src.services.ad_directory_service import ADComputerDirectory, VIPUserData
 from src.services.ad_group_service import ADGroupService
@@ -27,24 +29,42 @@ class ADService:
     AD Service using pywin32 ADSI for automatic gMSA authentication.
 
     This service uses Windows ADSI (via pywin32) which automatically:
-    - Discovers domain controllers via DNS SRV records
+    - Discovers domain controllers via DNS SRV records (or, given a region whose
+      settings.toml lists domain_controllers, pins every read and write to one
+      of those - see DomainControllerSelector)
     - Uses Integrated Windows Authentication (Kerberos/NTLM)
     - Works with gMSA accounts without explicit credentials
 
     Matches the behavior of the legacy PowerShell ADService.
     """
 
-    def __init__(self, config_provider=None):
+    def __init__(self, config_provider=None, region: Optional[str] = None):
         """
         Initialize ADService.
 
         Args:
             config_provider: Optional configuration provider for group names, etc.
+            region: Region whose configured domain controllers to pin to. Needs
+                config_provider too; without both the service binds serverless.
         """
         self.config = config_provider
-        self._executor = LdapQueryExecutor()
+        self._executor = LdapQueryExecutor(dc_selector=self._build_dc_selector(config_provider, region))
         self._computers = ADComputerDirectory(self._executor, config_provider)
         self._groups = ADGroupService(self._executor)
+
+    @staticmethod
+    def _build_dc_selector(config_provider, region: Optional[str]) -> Optional[DomainControllerSelector]:
+        if config_provider is None:
+            return None
+        if not region:
+            logger.warning("AD service constructed without a region - domain controller not pinned")
+            return None
+        return DomainControllerSelector(config_provider.get_domain_controllers(region))
+
+    @property
+    def domain_controller(self) -> str:
+        """The domain controller this service is pinned to, or "" (not pinned yet / serverless)."""
+        return self._executor.domain_controller
 
     # -------------------------------------------------------------------------
     # Computer Operations (delegated to ADComputerDirectory)
@@ -96,8 +116,9 @@ class ADService:
     def add_to_group(self, computer_dn: str, group_dn: str) -> bool:
         return self._groups.add_to_group(computer_dn, group_dn)
 
-    def remove_from_group(self, computer_dn: str, group_dn: str) -> bool:
-        return self._groups.remove_from_group(computer_dn, group_dn)
+    def remove_from_group(self, computer_dn: str, group_dn: str,
+                          member_name: Optional[str] = None) -> RemoveResult:
+        return self._groups.remove_from_group(computer_dn, group_dn, member_name=member_name)
 
     # -------------------------------------------------------------------------
     # Cache Management

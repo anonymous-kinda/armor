@@ -44,6 +44,7 @@ Plus three tools that answer questions rather than assert:
 | `count_funnel.py` | "Why did 41,900 findings turn into 12 quarantined machines?" (every drop measured and attributed - parse failures, identifier-less rows and collapsed duplicates are each counted, so any residual is genuinely unexplained) |
 | `trace_host.py` | "Why is *this* machine quarantined / not quarantined?" |
 | `preview_run.py` | "What would the next run do?" and "did this run converge?" |
+| `release_blockers.py` | "Why would each quarantined host be released - or not?" Reads a kept preview sandbox; read-only. |
 
 ## The runbook
 
@@ -209,3 +210,22 @@ Worth saying out loud when presenting the results:
 | `preview_run.py` | Real pipeline, AD writes intercepted, state sandboxed |
 | `decision_oracle.py` | The second implementation of the rules |
 | `_common.py` | Findings model, artifact loaders, rendering |
+
+
+## `release_blockers.py` - why releases are blocked
+
+```bash
+python utils/preview_run.py --region ENT --assume-online --sandbox /scratch/preview
+python utils/release_blockers.py --region ENT --sandbox /scratch/preview --summary-only
+python utils/release_blockers.py --region ENT --sandbox /scratch/preview --prior-audit logs/audit_ENT_<date>.jsonl --json out.json
+```
+
+Lists every host in a quarantine or pre-quarantine group when the preview started, with one reason
+(`would_release`, `tier_change`, `blocked_offline`, `blocked_ad_error`, `unclear_group_filing`, `stays_open_findings`,
+`stays_pending_approval`, `stays_unexplained`, ...), flags (`wrong_group_type`, `in_both_tiers`,
+`duplicate_identity`, `prior_remove_failed`) and evidence for hosts held by findings: count, oldest age
+and Tenable's last-seen age, classed `fresh` / `stale` / `unknown` against `--stale-days`. It does not
+decide whether stale means remediated. Read-only: no Tenable or AD connection, writes only `--json`.
+`--summary-only` prints counts with no host names. Not part of `run_all.py`: it answers a question
+rather than asserting a claim. `preview_run.py` also refuses to start if the sandbox copy of
+`settings.toml` names an absolute, UNC or `..` path, or if the sandbox is the live `data/` or `logs/`.
