@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from src.models.enums import LifecyclePhase
 from src.models.asset_record import AssetRecord
 from src.core.asset_inventory import AssetInventory
-from src.core.eligibility_engine import EligibilityEngine
+from src.core.eligibility_engine import EligibilityEngine, SUPPRESSION_SAFETY_CAP
 from src.core.approval_store import ApprovalStore
 from src.core.circuit_breaker import CircuitBreaker
 from src.core.reconciler import QuarantineReconciler
@@ -144,6 +144,77 @@ class Pipeline:
                 server_hosts.add(name)
 
         return target_phases, server_hosts, assets_by_name, collisions
+
+    @staticmethod
+    def _cap_only_demotions(assets_by_name) -> Set[str]:
+        """Join keys whose target is Pre-Quarantine ONLY because the X1 cap held back an approved finding.
+
+        Read off recorded state, re-deciding nothing: in scope, at PRE_QUARANTINE, at least one finding at QUARANTINE
+        that is approved and carries SUPPRESSION_SAFETY_CAP, and no host-wide shield (every exemption category except
+        X1's own plugin-scoped tag, plus the is_vip/is_excluded flags). Undo the cap and that finding is approved and
+        eligible again, so the cap is the only cause. pre_quarantine_reason is not used: it names the actionable
+        cause first."""
+        hosts = set()
+        for name, asset in assets_by_name.items():
+            if not getattr(asset, "in_scope", False) or asset.lifecycle_phase != LifecyclePhase.PRE_QUARANTINE:
+                continue
+            host_wide = [c for c in asset.exemption_categories if c != EligibilityEngine.EXEMPTION_SAFETY_CAP]
+            if host_wide or asset.is_vip or asset.is_excluded:
+                continue
+            if any(v.lifecycle_phase == LifecyclePhase.QUARANTINE and v.is_approved
+                   and v.suppression_reason == SUPPRESSION_SAFETY_CAP for v in asset.vulnerabilities):
+                hosts.add(name)
+        return hosts
+
+    def _record_x1_trips(self, report: ExecutionReport, region: str, security_groups) -> None:
+        """Say, per plugin that tripped the X1 cap, how many hosts left Quarantine because of it and how many are
+        still in a Quarantine group. Read off recorded state and the report; decides and changes nothing.
+
+        A host is attributed to a tripped plugin when it is a cap-only demotion (_cap_only_demotions) carrying an
+        approved, capped finding of that plugin. Released = an executed Quarantine REMOVE this run; waiting = still in
+        a Quarantine group at the end of the run (offline, failed or not attempted).
+        """
+        trips = getattr(self.engine, "x1_trips", None)
+        if not isinstance(trips, (list, tuple)) or not trips:
+            return
+        _, _, assets_by_name, _ = self._build_reconciliation_inputs(self.repo.assets.values())
+        capped = self._cap_only_demotions(assets_by_name)
+        q_groups = {(security_groups or {}).get(k, "") or k for k in self._Q_GROUP_KEYS}
+        removed = {_short_name(a.asset_name) for a in report.actions
+                   if a.action_type == "REMOVE" and a.group_name in q_groups}
+        released_all: Set[str] = set()
+        waiting_all: Set[str] = set()
+        for trip in trips:
+            hosts = [h for h in capped
+                     if any(v.plugin_id == trip.plugin_id and v.is_approved and v.suppression_reason == SUPPRESSION_SAFETY_CAP
+                            and v.lifecycle_phase == LifecyclePhase.QUARANTINE for v in assets_by_name[h].vulnerabilities)]
+            released_hosts = {h for h in hosts if h in removed and not (set(assets_by_name[h].ad_current_groups) & q_groups)}
+            waiting_hosts = {h for h in hosts if set(assets_by_name[h].ad_current_groups) & q_groups}
+            released, waiting = len(released_hosts), len(waiting_hosts)
+            released_all |= released_hosts
+            waiting_all |= waiting_hosts
+            report.record_x1_trip(trip.plugin_id, trip.plugin_name, trip.count, trip.limit, released, waiting)
+            logger.warning(
+                "X1 cap effect for plugin %s (%s): %d host(s) left Quarantine this run because of the cap, %d still in "
+                "a Quarantine group (offline, failed or not attempted). [X1]",
+                trip.plugin_id, trip.plugin_name or "name unknown", released, waiting,
+                extra={"exemption_stage": "X1", "event": "x1_cap_effect", "plugin_id": trip.plugin_id,
+                       "plugin_name": trip.plugin_name, "eligible_findings": trip.count, "max_limit": trip.limit,
+                       "released": released, "waiting": waiting})
+            self.audit.log_action("x1_cap_tripped", region=region, plugin_id=trip.plugin_id,
+                                  plugin_name=trip.plugin_name, count=trip.count, limit=trip.limit,
+                                  released=released, waiting=waiting)
+        # A host capped by two tripped plugins is in both plugins' counts above; these totals count each host once.
+        report.x1_released_hosts = len(released_all)
+        report.x1_waiting_hosts = len(waiting_all)
+
+    def _record_x1_trips_safely(self, report: ExecutionReport, region: str, security_groups) -> None:
+        """_record_x1_trips behind a guard: it runs after Phase 6's writes, and a broken tally (like a failed
+        reconciliation identity) must not stop a region. Logged at ERROR; the run is not degraded."""
+        try:
+            self._record_x1_trips(report, region, security_groups)
+        except Exception:
+            logger.error("X1 cap trip tally failed", exc_info=True)
 
     # Which security_groups keys belong to which tier. Used both to stamp
     # membership and to re-derive ad_group_state after an action changes it.
@@ -788,6 +859,8 @@ class Pipeline:
                 dc = getattr(self.ad, "domain_controller", "")
                 report.domain_controller = dc if isinstance(dc, str) else ""
 
+                self._record_x1_trips_safely(report, region, security_groups)
+
                 logger.info(f"Execution complete. {actions_taken} actions logged to audit.")
 
                 # Final Report: emitted as a single structured record (full text plus
@@ -867,6 +940,10 @@ class Pipeline:
                         "actions_skipped_offline": report.skipped_offline_count,
                         "actions_already_absent": report.already_absent_count,
                         "domain_controller": report.domain_controller,
+                        "x1_cap_trips": report.x1_cap_trips,
+                        "x1_cap_trip_count": len(report.x1_cap_trips),
+                        "x1_released_hosts": report.x1_released_hosts,
+                        "x1_waiting_hosts": report.x1_waiting_hosts,
                         "actions_planned": report.planned_action_count,
                         "actions_dropped_no_group": report.dropped_action_count,
                         "report_text": report_summary,

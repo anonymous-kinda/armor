@@ -1,4 +1,5 @@
-from typing import List, Optional, Set, Tuple
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
 from datetime import datetime, timezone
 from src.models.vuln_record import VulnRecord
 from src.models.asset_record import AssetRecord
@@ -17,6 +18,16 @@ logger = logging.getLogger(__name__)
 SUPPRESSION_ETP = "ETP Exemption"
 SUPPRESSION_GLOBAL_PLUGIN = "Global Plugin Exemption"
 SUPPRESSION_SAFETY_CAP = "Mass-Action Safety Cap"
+
+
+@dataclass
+class X1Trip:
+    """One plugin that reached [quarantine].max_systems_per_plugin this run (T1 spec 015). A record, not a decision."""
+    plugin_id: str
+    plugin_name: str
+    count: int
+    limit: int
+    hosts: List[str] = field(default_factory=list)   # dns names whose finding the cap revoked
 
 
 class EligibilityEngine:
@@ -174,6 +185,8 @@ class EligibilityEngine:
         # Distinct severity strings already warned about (see V3). One line per
         # unrecognized severity, not one per finding carrying it.
         self._warned_unconfigured_severities: Set[str] = set()
+        # Plugins that tripped X1 in the latest apply_safety_thresholds call (reset per call).
+        self.x1_trips: List[X1Trip] = []
 
     def _match_protective_exemptions(self, asset: AssetRecord):
         """
@@ -1003,6 +1016,8 @@ class EligibilityEngine:
         max_limit = self.config.quarantine.max_systems_per_plugin
         bypassed_plugins = set(self.config.get_max_sys_q_overrides())
         plugin_counts = {}
+        self.x1_trips = []
+        trips: Dict[str, X1Trip] = {}
 
         # Count currently eligible (bypassed plugins are excluded here, which
         # is sufficient to exempt them - see docstring)
@@ -1019,13 +1034,27 @@ class EligibilityEngine:
                      if count >= max_limit:
                          vuln.is_q_eligible = False
                          vuln.suppression_reason = SUPPRESSION_SAFETY_CAP
+                         trip = trips.setdefault(vuln.plugin_id, X1Trip(vuln.plugin_id, "", count, max_limit))
+                         trip.plugin_name = trip.plugin_name or (vuln.plugin_name or "")
+                         trip.hosts.append(asset.dns_name)
                          logger.warning("Safety Threshold: Plugin %s reaches/exceeds limit (%d >= %d). Revoking eligibility for %s. [X1: Mass-Action Safety Cap, SAFETY NET]", vuln.plugin_id, count, max_limit, asset.dns_name,
                                         extra={"exemption_stage": "X1", "exemption_type": "Mass-Action Safety Cap",
                                                "exemption_tier": "SAFETY NET", "dns_name": asset.dns_name,
                                                "plugin_id": vuln.plugin_id, "count": count, "max_limit": max_limit})
                      else:
                          logger.debug("Safety Threshold: Plugin %s within limit (%d < %d) for %s.", vuln.plugin_id, count, max_limit, asset.dns_name)
-        
+
+        # One loud line per tripped plugin; the per-host WARNING above stays as it was.
+        for trip in trips.values():
+            self.x1_trips.append(trip)
+            logger.error(
+                "X1 cap tripped for plugin %s (%s): %d hosts Quarantine-eligible, limit %d. Eligibility revoked "
+                "for %d host(s). No patch yet, or the plugin is misreading devices: contact Tenable support. [X1]",
+                trip.plugin_id, trip.plugin_name or "name unknown", trip.count, trip.limit, len(trip.hosts),
+                extra={"exemption_stage": "X1", "event": "x1_cap_tripped", "plugin_id": trip.plugin_id,
+                       "plugin_name": trip.plugin_name, "eligible_findings": trip.count, "max_limit": trip.limit,
+                       "hosts_revoked": len(trip.hosts)})
+
         if logger.isEnabledFor(logging.DEBUG):
             # Log summary of counts for active plugins
             active_counts = {k:v for k,v in plugin_counts.items() if v > 0}

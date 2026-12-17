@@ -37,6 +37,12 @@ class ExecutionReport:
         self._display_utc_offset_hours = display_utc_offset_hours
         self.actions: List[ActionRecord] = []
         self.domain_controller: str = ""  # DC the run was pinned to; "" = serverless
+        # One entry per plugin that tripped the X1 cap this run: plugin_id, plugin_name, count, limit, released
+        # (hosts that left Quarantine because of it) and waiting (still in a Quarantine group).
+        self.x1_cap_trips: List[Dict[str, Any]] = []
+        # Distinct hosts across ALL tripped plugins: a host capped by two plugins is in both rows but once here.
+        self.x1_released_hosts: int = 0
+        self.x1_waiting_hosts: int = 0
         self.initial_states: Dict[str, List[str]] = {}  # dns_name -> [groups]
         
         # Tracking lists for final report
@@ -239,6 +245,11 @@ class ExecutionReport:
     def record_initial_state(self, asset_name: str, groups: List[str]):
         """Record the initial AD group membership of an asset."""
         self.initial_states[asset_name] = groups
+
+    def record_x1_trip(self, plugin_id: str, plugin_name: str, count: int, limit: int, released: int, waiting: int):
+        """Record one tripped X1 plugin with its effect on Quarantine membership."""
+        self.x1_cap_trips.append({"plugin_id": plugin_id, "plugin_name": plugin_name, "count": count,
+                                  "limit": limit, "released": released, "waiting": waiting})
 
     def record_action(self, asset_name: str, action: str, group: str, reason: str,
                       already_absent: bool = False):
@@ -601,6 +612,17 @@ class ExecutionReport:
         local_time = self.timestamp + timedelta(hours=self._display_utc_offset_hours)
         lines.append(f"Timestamp: {local_time.strftime('%Y-%m-%d %H:%M:%S')} (UTC{self._display_utc_offset_hours:+d})")
         lines.append(f"Domain Controller: {self.domain_controller or '(serverless)'}")
+        if self.x1_cap_trips:
+            lines.append(f"\n[X1 Cap Trips] {len(self.x1_cap_trips)} plugin(s) reached the Mass-Action Safety Cap "
+                         "(contact Tenable support: no patch yet, or the plugin is misreading devices)")
+            lines.append(f"{self.x1_released_hosts} host(s) released, {self.x1_waiting_hosts} host(s) waiting "
+                         "(distinct hosts; the per-plugin rows below can overlap when a host is capped by "
+                         "more than one plugin)")
+            for t in self.x1_cap_trips:
+                lines.append(f"Plugin {t['plugin_id']} ({t['plugin_name'] or 'name unknown'}): "
+                             f"{t['count']} hosts over limit {t['limit']}, released {t['released']} from Quarantine "
+                             f"this run, waiting {t['waiting']} still in a Quarantine group")
+            lines.append("")
         lines.append("=" * 50)
         
         lines.append(f"\n[Input]")

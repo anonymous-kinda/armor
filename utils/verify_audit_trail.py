@@ -377,6 +377,9 @@ def _display_name(records, host: str) -> str:
     return host
 
 
+X1_SIGNAL_EVENTS = frozenset({"x1_cap_tripped", "x1_cap_effect"})
+
+
 def _check_run_health(report: CheckReport, log_records: Sequence[Dict[str, Any]],
                       run_id: Optional[str], audit: Sequence[Dict[str, Any]]) -> None:
     if not log_records:
@@ -395,6 +398,8 @@ def _check_run_health(report: CheckReport, log_records: Sequence[Dict[str, Any]]
             report.fail("log.phases", phase,
                         "phase was entered but never exited - the run died inside it")
 
+    # The X1 trip signal is a deliberate ERROR/WARNING about an operational event, not a run failure.
+    run = [r for r in run if (r.get("data") or {}).get("event") not in X1_SIGNAL_EVENTS]
     errors = [r for r in run if r.get("level") in ("ERROR", "CRITICAL")]
     degraded = [r for r in run if "completed DEGRADED" in str(r.get("message", ""))]
     report.stats["ERROR/CRITICAL log records"] = len(errors)

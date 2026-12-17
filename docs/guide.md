@@ -60,6 +60,12 @@ Changes that landed 2026-09-10 and are reflected throughout:
 Earlier changes still reflected throughout:
 - The **X1 mass-action safety cap** holds an affected asset at
   Pre-Quarantine instead of dropping it to Compliant (§5, §8).
+- The **X1 cap trip signal**: when a plugin reaches `max_systems_per_plugin` the log carries one ERROR
+  (`X1 cap tripped for plugin`, plugin id and name, eligible-finding count, limit; contact Tenable support), the
+  execution report an `[X1 Cap Trips]` block (per plugin: hosts over the limit, `released` from Quarantine this run,
+  `waiting` still in a Quarantine group; the header gives distinct-host totals, and per-plugin rows can overlap when a
+  host is capped by two plugins), and the audit log one `x1_cap_tripped` record per plugin. Absent when nothing
+  tripped. Reporting only: no decision or exit code changes.
 - **`classify_type()`** requires positive identification of Windows;
   a non-Windows OS string is Unknown, not Workstation (§3).
 
