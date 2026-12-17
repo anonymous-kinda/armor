@@ -159,11 +159,9 @@ class ApprovalStore:
         approval was originally written under whatever dns_name Tenable reported
         at the time (add_approval() is only ever called from
         promote_to_approvals(), keyed off asset.dns_name) - a format that isn't
-        consistent even for the same host across scan runs. A ghost host is
-        released using a dns_name resolved fresh from AD instead (Pipeline Phase
-        6's real_dns_name), which can legitimately be a different FQDN form, or
-        fall back to a bare short name if that AD lookup doesn't return a
-        DNSHostName. Exact-string matching would silently leave that host's
+        consistent even for the same host across scan runs. Pipeline Phase 6 passes the
+        reconciler join key (the roster CN), which can differ from the stored
+        dns_name form (FQDN vs short name). Exact-string matching would silently leave that host's
         approvals behind forever, since nothing revisits a host once it's off
         every AD quarantine group. short_name() is the one format both sides are
         guaranteed to agree on - the same join key the reconciler already uses to

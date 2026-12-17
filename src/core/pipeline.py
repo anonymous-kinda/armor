@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 from dataclasses import dataclass
 
@@ -601,6 +602,17 @@ class Pipeline:
                         ("PRE_QUARANTINE", "REMOVE"): "released_pre_q",
                     }
 
+                    # Every REMOVE planned for each host, counted from the whole
+                    # plan including those dropped below for missing group config:
+                    # a dropped REMOVE never ran, so the host is still in that
+                    # group and must still hold back the purge. A host can have
+                    # several REMOVEs per run (one per roster group that holds it,
+                    # across tiers too), so "its REMOVE succeeded" has no single answer.
+                    planned_removes = Counter(
+                        item.dns_name for item in plan.all_actions() if item.action == "REMOVE"
+                    )
+                    completed_removes: Counter = Counter()
+
                     # Resolve every action's target identity up front (cheap for
                     # in-scan assets; a cache-hit AD lookup for ghost hosts - see
                     # ADComputerDirectory's cache), so the online-status check
@@ -669,7 +681,6 @@ class Pipeline:
                         if _asset is not None and _real_dns in online_status:
                             _asset.is_online = online_status[_real_dns]
 
-                    released_hosts = []
                     for item, target, real_dns_name in resolved_actions:
                         audit_ref = audit_refs[(item.group_type, item.action)]
 
@@ -737,19 +748,32 @@ class Pipeline:
                         if success:
                             actions_taken += 1
                             if item.action == "REMOVE":
-                                if final_phase == LifecyclePhase.COMPLIANT:
-                                    # CLEANUP: clear all persisted state for this host - covers
-                                    # ghost hosts too, which have no AssetRecord.vulnerabilities
-                                    # to loop over. Deferred to a single batched call below
-                                    # rather than a full state-file read-modify-write per host.
-                                    self.approvals.remove_all_for_host(real_dns_name)
-                                    released_hosts.append(real_dns_name)
-                                else:
+                                completed_removes[item.dns_name] += 1
+                                if final_phase != LifecyclePhase.COMPLIANT:
                                     logger.debug(
                                         "Host %s removed from %s but target phase is %s this run "
                                         "(moving tiers, not leaving) - preserving approvals/snapshot",
                                         real_dns_name, item.group_name, final_phase.name,
                                     )
+
+                    # PURGE GATE. A host is released, and its approvals and snapshot
+                    # rows purged, only when EVERY removal planned for it completed
+                    # AND its target this run is COMPLIANT (ghost hosts have no
+                    # target, which reads as COMPLIANT). Gating per REMOVE would
+                    # strip the approvals of a host still in a Quarantine group:
+                    # Pre-Quarantine removals run first and are not online-gated, so
+                    # one could succeed and purge before the same host's Quarantine
+                    # REMOVE is skipped as offline (S-02). It also purges a host
+                    # with two REMOVEs once, not twice. Keyed on the reconciler join
+                    # key, the form approvals were stored under (both stores match
+                    # on short_name()).
+                    released_hosts = sorted(
+                        host for host, planned in planned_removes.items()
+                        if completed_removes.get(host, 0) == planned
+                        and target_phases.get(host, LifecyclePhase.COMPLIANT) == LifecyclePhase.COMPLIANT
+                    )
+                    for host in released_hosts:
+                        self.approvals.remove_all_for_host(host)
 
                     if released_hosts:
                         logger.debug("Purging persisted approval/snapshot state for %d released host(s): %s",
