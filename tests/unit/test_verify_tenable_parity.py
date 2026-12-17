@@ -90,3 +90,16 @@ def test_a_real_first_seen_mismatch_still_fails():
     export = [exported_asset(NEW_UUID, [vuln(NEW_UUID, "100", NEW_DT)])]
     report = compare(raw, export)
     assert ("tenable.field.first_seen", "host1:100") in fails(report)
+
+
+def test_two_exported_identities_but_one_live_row_is_drift_not_a_field_fail():
+    # Setting off, both identities exported for plugin 100, but Tenable now returns
+    # only the current identity's row. The stale identity's finding must not be
+    # compared against the other identity's row.
+    raw = [row(NEW_UUID, "100", NEW_FIRST)]
+    export = [exported_asset(NEW_UUID, [vuln(NEW_UUID, "100", NEW_DT)], would=[OLD_UUID]),
+              exported_asset(OLD_UUID, [vuln(OLD_UUID, "100", OLD_DT)])]
+    report = compare(raw, export)
+    assert fails(report) == []
+    assert report.compared["tenable.field_parity"] == 1
+    assert any(f.check == "tenable.presence" and f.severity == "INFO" for f in report.findings)

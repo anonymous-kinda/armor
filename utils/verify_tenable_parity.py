@@ -256,6 +256,11 @@ def _matching_row(live_rows: Sequence[Dict[str, Any]], vuln: Dict[str, Any]) -> 
     return live_rows[0]
 
 
+def _same_uuid(row: Dict[str, Any], vuln: Dict[str, Any]) -> bool:
+    want = str(vuln.get("tenable_reported_uuid") or vuln.get("uuid") or "").lower()
+    return bool(want) and str(row.get("uuid") or "").lower() == want
+
+
 def _compare_counts(report: CheckReport, live, exported) -> None:
     live_hosts = {h for h, _ in live}
     export_hosts = {h for h, _ in exported}
@@ -317,8 +322,21 @@ def _compare_fields(report: CheckReport, live, exported, run_time, args) -> None
             continue
 
         for entry in exp:
-            _compare_entry(report, subject, _matching_row(live_rows, entry["vuln"]),
-                           entry["vuln"], entry["asset"], run_time, args)
+            row = _matching_row(live_rows, entry["vuln"])
+            if len(exp) > 1 and not _same_uuid(row, entry["vuln"]):
+                # Several identities exported for this (host, plugin) - supersession
+                # off, or a short-name collision - and none of the live rows is this
+                # one's. Comparing it against another identity's row would report
+                # field drift that is not there; it is presence drift instead.
+                remediated_since_run += 1
+                level = report.fail if args.strict_drift else report.info
+                level("tenable.presence", subject,
+                      "an exported identity for this host and plugin has no live row of its "
+                      "own in SC any more (another identity of the same name still has one)",
+                      actual=entry["vuln"].get("uuid"), run_time=run_time.isoformat())
+                report.counted("tenable.presence")
+                continue
+            _compare_entry(report, subject, row, entry["vuln"], entry["asset"], run_time, args)
 
     if new_since_run:
         report.stats["findings new in SC since the run"] = new_since_run

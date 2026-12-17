@@ -777,8 +777,8 @@ identity 4.
 | `Superseded Agent Identities: N (M findings dropped)` | `superseded_assets`, `superseded_findings` | Stale agent identities removed in Phase 1. Always 0 while `supersede_stale_agents` is off. `M` is the fourth term of identity 2. |
 | `Would Supersede (setting off, nothing removed): N identities (M findings)` | `would_supersede_assets`, `would_supersede_findings` | What the setting would remove if it were on. In no identity, since nothing was removed. |
 
-The run log also carries `Records fetched per repository` (Phase 1) when a
-region has more than one repository.
+The run log also carries `Records fetched per repository` (Phase 1) on every
+run.
 
 ### The three numbers people expect to add up, and why they don't
 

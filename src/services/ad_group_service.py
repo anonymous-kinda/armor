@@ -407,12 +407,12 @@ class ADGroupService:
 
     def _member_dns(self, ldap_filter: str) -> Tuple[str, ...]:
         rows = self._executor.execute_query(ldap_filter, ['distinguishedName'])
-        dns = tuple(r.get("distinguishedName") for r in rows)
-        if not all(dns):
+        raw = [r.get("distinguishedName") for r in rows]
+        if not all(raw):
             # A matching row the DC returned without a DN is an answer we can't
             # read - dropping it would turn "a member exists" into "absent".
             raise ValueError("verification row without distinguishedName")
-        return dns
+        return tuple(str(dn) for dn in raw)
 
     def _log_fields(self, operation: str, computer_dn: str, group_dn: str) -> Dict[str, Any]:
         return {
