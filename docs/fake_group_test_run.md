@@ -72,6 +72,8 @@ groups of every other region in the sandbox.
 
 ## 3. Record, then seed the groups
 
+**Run `-Mode Report` before the first `run`, even if you seed nothing:** it is the only step that resolves each fake group in AD and refuses one that is ambiguous or nested. `run` itself never asks AD.
+
 Empty rosters make the plan all ADDs and never exercise the release path.
 
 ```
@@ -98,7 +100,7 @@ logged as a **failure**, writes a `*_failed` audit record and makes the run exit
   unchanged); choose one that is **not in Tenable** to see it removed correctly from the workstation group.
 - `both_tiers`: a host in the inventory as a server is removed from the server group on the first run, then every later
   REMOVE aimed at that group fails and the workstation membership is never removed (no convergence). A host not in
-  Tenable is removed from both.
+  Tenable is removed from the server group on the first run and the workstation group on the next (two runs).
 - A host whose target is Quarantine gets no REMOVE at all, so do not use a vulnerable approved host for these rows.
 
 Roster-driven removes, the verified remove, DC pinning and the "member of both groups of one tier" WARNING exist only in
@@ -125,9 +127,11 @@ Extra arguments such as `--debug` pass to `main.py`. Exit 0 is clean,
 - `data\quarantine_state_CON.json` in the sandbox: the released host's approvals gone; the offline host's kept.
 - `data\risk_exposure_CON.jsonl`: `ad_current_groups`, `ad_group_state`, `reconciliation_actions` for the seeded hosts.
 - `squire\CON_SQUIRE_Data.json`: written here, not live.
-- A second `run` should plan nothing for hosts that were handled (offline excepted): convergence.
+- A second `run` should plan nothing for hosts that were handled (offline excepted, and `both_tiers` on main, which needs two runs): convergence.
 
 Run `utils` verifiers by pointing them at the sandbox only if their path options allow; otherwise read the files above.
+
+Optional top-level `extra_allowed = ["..."]` in `fakes.toml` widens the allow-list (e.g. a spare fake group); `build` does not use it. A sandbox on a UNC path or a path containing `'` is refused.
 
 ## 6. Undo
 

@@ -167,7 +167,7 @@ def preflight(sandbox: Path, region: str, fake_file: Path, source: Optional[Path
             isinstance(v, str) and v.strip() for v in (body.get("security_groups") or {}).values()
         ):
             problems.append(f"region {other} still has security groups configured in the sandbox - a region switch would reach live groups")
-    if settings.get("authorization", {}).get(region, {}).get("approve_pending") is True:
+    if settings.get("authorization", {}).get(region, {}).get("approve_pending") not in (None, False):
         problems.append("authorization.%s.approve_pending is true in the sandbox - a bulk approval would run; set it false in the sandbox copy" % region)
     if not (sandbox / "src" / "main.py").exists():
         problems.append("sandbox has no src/main.py")
