@@ -66,11 +66,11 @@ def test_every_ad_call_of_a_run_goes_to_one_domain_controller(tmp_path, monkeypa
     """Roster reads, binds and writes of one run must all land on the same DC."""
     domain = _released_host_world()
     out = run(tmp_path, monkeypatch, domain, approved=[("rel01.corp.example.com", APPROVED_PLUGIN)])
-    assert out.success, out.reason()
     assert any(e.get("roster") for e in domain.events), "precondition: the run never read a roster"
     touched = {e["dc"] for e in domain.events if e["kind"] in ("search", "write") or
                (e["kind"] == "bind" and e["path"] != "RootDSE")}
     assert len(touched) == 1, f"one run used {len(touched)} domain controllers: {sorted(touched)}"
+    assert out.success, out.reason()
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +105,7 @@ def test_control_nested_membership_is_not_called_success(tmp_path, monkeypatch):
     out = run(tmp_path, monkeypatch, domain, approved=[("nest01.corp.example.com", APPROVED_PLUGIN)])
     refused = [w for w in domain.writes("remove") if not w["ok"]]
     assert refused, "precondition: the remove of the nested member must have been attempted and refused"
-    assert not out.success, "a host held by nested membership was reported released"
+    assert out.error is None and not out.success, "a host held by nested membership was reported released"
     assert any(k.startswith("nest01:") for k in out.approvals_after), "approval purged for a host still held"
 
 
