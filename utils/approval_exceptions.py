@@ -38,12 +38,25 @@ Reasons (an exception carries one or more):
   X-COLLISION      Records for the name in different DNS domains: probably two machines.
   X-OS             Tenable's own scan says non-Windows while AD says Windows (a reused name?).
   X-NO-RECORD      The key is listed but the export has no record for the host.
+  X-NO-FINDING     The export has records for the host, but none carries this plugin, so nothing
+                   in the export says the key is still true.
+
+X-DUPLICATE, X-STALE-IDENTITY, X-NO-RECORD and X-NO-FINDING are report-only codes outside the
+design's section 4 catalog. They lean toward exception on purpose; once supersession records its
+decline reasons, X-DUPLICATE maps to X-DISAGREE or the B-OVERLAP badge.
 
 Badges (shown and counted, never make an exception):
   B-FINDING-AGE    This finding is older than --stale-days though its record is fresh (the check
                    may not have run on the last scan, for example an uncredentialed one).
   B-REPLACED       A partner record supersession would retire exists, but the key does not rest
                    on it alone.
+  B-OS-AMBIGUOUS   Tenable's OS fingerprint holds several guesses (one per line), so it is not
+                   read as a disagreement with AD.
+
+The tool refuses (exit 2) rather than report on mismatched inputs: a state file with no snapshot,
+an export line with no run_timestamp, export lines from two runs, or an export whose run did not
+start within MAX_RUN_GAP_HOURS before the snapshot. A report built from two different runs would be
+silently wrong.
 
 Age is measured at the snapshot's own timestamp, not at "now", so re-running the report later
 gives the same answer.
@@ -63,6 +76,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common as C
 
 DEFAULT_STALE_DAYS = 30
+MAX_RUN_GAP_HOURS = 12            # export run start to snapshot; daily runs are 24 h apart
+
+
+class InputMismatch(Exception):
+    """The inputs cannot be reported on together; main() exits 2."""
 APPROVABLE_PHASE = "QUARANTINE"   # promote_to_approvals skips any other snapshot phase
 
 
@@ -97,6 +115,10 @@ def _is_windows(text: Any) -> bool:
     return "windows" in str(text or "").lower()
 
 
+def _os_guesses(text: Any) -> List[str]:
+    return [line.strip() for line in str(text or "").splitlines() if line.strip()]
+
+
 def _classify(host: str, plugin: str, records: List[Dict[str, Any]], at: datetime,
               stale_days: int) -> Dict[str, Any]:
     reasons: List[str] = []
@@ -117,15 +139,16 @@ def _classify(host: str, plugin: str, records: List[Dict[str, Any]], at: datetim
         reasons.append("X-COLLISION")
     elif len(live) > 1:
         reasons.append("X-DUPLICATE")
-    if retiring:
-        holders_live = [r for r in live if _has_plugin(r, plugin)]
-        if not holders_live and any(_has_plugin(r, plugin) for r in retiring):
+    holders = [r for r in live if _has_plugin(r, plugin)]
+    if not holders and not any(_has_plugin(r, plugin) for r in retiring):
+        reasons.append("X-NO-FINDING")
+    elif retiring:
+        if not holders:
             reasons.append("X-STALE-IDENTITY")
         else:
             badges.append("B-REPLACED")
 
     # Age: every live record that carries this plugin. Held wins: one stale record is enough.
-    holders = [r for r in live if _has_plugin(r, plugin)] or live
     ages = [_record_last_seen_days(r, at) for r in holders]
     known = [a for a in ages if a is not None]
     evidence["record_last_seen_days"] = max(known) if known else None
@@ -136,18 +159,38 @@ def _classify(host: str, plugin: str, records: List[Dict[str, Any]], at: datetim
     if "X-AGE" not in reasons and finding_ages and max(finding_ages) > stale_days:
         badges.append("B-FINDING-AGE")
 
-    if any(r.get("tenable_operating_system") and not _is_windows(r.get("tenable_operating_system"))
-           and _is_windows(r.get("ad_operating_system")) for r in records):
-        reasons.append("X-OS")
+    for r in records:
+        guesses = _os_guesses(r.get("tenable_operating_system"))
+        if not guesses or not _is_windows(r.get("ad_operating_system")):
+            continue
+        if len(guesses) > 1:
+            if "B-OS-AMBIGUOUS" not in badges:
+                badges.append("B-OS-AMBIGUOUS")
+        elif not _is_windows(guesses[0]) and "X-OS" not in reasons:
+            reasons.append("X-OS")
 
-    order = ["X-NO-RECORD", "X-AGE", "X-STALE-IDENTITY", "X-DUPLICATE", "X-COLLISION", "X-OS"]
+    order = ["X-NO-RECORD", "X-NO-FINDING", "X-AGE", "X-STALE-IDENTITY", "X-DUPLICATE", "X-COLLISION", "X-OS"]
     return {"reasons": sorted(reasons, key=order.index), "badges": badges, "evidence": evidence}
 
 
 def build_report(state: Dict[str, Any], export: Sequence[Dict[str, Any]],
                  stale_days: int = DEFAULT_STALE_DAYS) -> Dict[str, Any]:
-    snapshot = state.get("snapshot") or {}
-    at = C.parse_ts(snapshot.get("timestamp")) or C.run_timestamp(export, state)
+    snapshot = state.get("snapshot")
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("status"), dict):
+        raise InputMismatch("the state file has no snapshot with a status block")
+    at = C.parse_ts(snapshot.get("timestamp"))
+    if at is None:
+        raise InputMismatch("the snapshot has no timestamp")
+    run_stamps = {str(line.get("run_timestamp") or "") for line in export}
+    if "" in run_stamps:
+        raise InputMismatch("an export line has no run_timestamp")
+    if len(run_stamps) > 1:
+        raise InputMismatch(f"export lines come from {len(run_stamps)} runs")
+    export_run = next(iter(run_stamps), "")
+    if export_run:
+        run_at = C.parse_ts(export_run)
+        if run_at is None or run_at > at or (at - run_at).total_seconds() > MAX_RUN_GAP_HOURS * 3600:
+            raise InputMismatch(f"export run {export_run} is not the run of snapshot {snapshot.get('timestamp')}")
     by_host = C.index_export(export)
 
     keys: Dict[str, Dict[str, Any]] = {}
@@ -173,6 +216,7 @@ def build_report(state: Dict[str, Any], export: Sequence[Dict[str, Any]],
     by_badge = Counter(b for i in items for b in i["badges"])
     summary = {
         "snapshot_timestamp": snapshot.get("timestamp", ""),
+        "export_run_timestamp": export_run,
         "stale_days": stale_days,
         "keys": len(items),
         "hosts": len({i["host"] for i in items}),
@@ -192,6 +236,7 @@ def render(report: Dict[str, Any], summary_only: bool = False) -> str:
     out = ["", "=" * 78, "APPROVAL LIST: CLEAR vs EXCEPTION (read-only; nothing was approved or changed)",
            "=" * 78,
            f"snapshot                          : {s['snapshot_timestamp'] or '(no timestamp)'}",
+           f"export run started                : {s['export_run_timestamp'] or '(empty export)'}",
            f"approval keys on the list         : {s['keys']} on {s['hosts']} hosts",
            f"clear                             : {s['clear']}",
            f"exception (would be held)         : {s['exception']} on {s['exception_hosts']} hosts"
@@ -240,11 +285,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     if missing:
         print("not found: " + ", ".join(missing), file=sys.stderr)
         return 2
+    out_path = Path(args.json).resolve() if args.json else None
+    data_dir = args.data.resolve()
+    if out_path is not None and (out_path == data_dir or data_dir in out_path.parents):
+        print(f"--json may not point into the data folder: {out_path}", file=sys.stderr)
+        return 2
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    report = build_report(state, C.load_ndjson(export_path), stale_days=args.stale_days)
+    try:
+        report = build_report(state, C.load_ndjson(export_path), stale_days=args.stale_days)
+    except InputMismatch as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
     print(render(report, args.summary_only))
-    if args.json:
-        Path(args.json).write_text(json.dumps(
+    if out_path is not None:
+        out_path.write_text(json.dumps(
             report if not args.summary_only else {"summary": report["summary"]}, indent=2), encoding="utf-8")
     return 0
 

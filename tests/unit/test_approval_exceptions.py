@@ -15,6 +15,7 @@ if str(UTILS) not in sys.path:
 import approval_exceptions as ae  # noqa: E402
 
 RUN = "2026-12-14T06:00:00+00:00"
+RUN_START = "2026-12-14T05:00:00+00:00"   # the export's run_timestamp: report start, before the snapshot
 
 
 def ago(days):
@@ -32,9 +33,9 @@ def state(*records, ts=RUN):
                                                      "exempted": [], "approved": []}}}
 
 
-def rec(dns, uuid, seen, tos="Microsoft Windows 11", ados="Windows 11 Enterprise", would=()):
+def rec(dns, uuid, seen, tos="Microsoft Windows 11", ados="Windows 11 Enterprise", would=(), run_ts=RUN_START):
     """An export line. `seen` maps plugin_id -> days since last seen (None = Tenable gave no last-seen)."""
-    return {"name": dns.split(".")[0].lower(), "dns_name": dns, "uuid": uuid,
+    return {"name": dns.split(".")[0].lower(), "dns_name": dns, "uuid": uuid, "run_timestamp": run_ts,
             "tenable_operating_system": tos, "ad_operating_system": ados,
             "would_supersede_identities": [{"uuid": u} for u in would],
             "vulnerabilities": [{"plugin_id": p, "last_seen": (ago(d) if d is not None else None)}
@@ -183,18 +184,109 @@ def test_missing_input_is_exit_2(tmp_path):
     assert ae.main(["--region", "ENT", "--data", str(tmp_path)]) == 2
 
 
-def test_never_imports_the_pipeline_and_opens_nothing_for_writing_but_json():
+WRITE_LIKE = {"write_text", "write_bytes", "open", "unlink", "rename", "replace", "mkdir", "touch",
+              "dump", "rmdir", "symlink_to", "hardlink_to", "chmod"}
+
+
+def test_never_imports_the_pipeline_and_has_one_write_call():
     tree = ast.parse((UTILS / "approval_exceptions.py").read_text(encoding="utf-8"))
+    writes = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            assert not any(a.name.split(".")[0] == "src" for a in node.names)
+            assert not any(a.name.split(".")[0] in ("src", "os", "shutil", "subprocess") for a in node.names)
         if isinstance(node, ast.ImportFrom):
-            assert (node.module or "").split(".")[0] != "src"
-        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") in ("write_text", "write_bytes"):
-            # the only write is the --json file the operator asks for
-            assert "json" in ast.unparse(node.func.value)
+            assert (node.module or "").split(".")[0] not in ("src", "os", "shutil", "subprocess")
         if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "open":
             assert False, "open() is not used; reads go through _common loaders"
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") in WRITE_LIKE:
+            writes.append(ast.unparse(node))
+    assert len(writes) == 1 and writes[0].startswith("out_path.write_text("), writes
+
+
+def _data(tmp_path, st=None, lines=None):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "quarantine_state_ENT.json").write_text(json.dumps(st or state(pending("pc1.a.test", "u1", ["100"]))))
+    lines = lines if lines is not None else [rec("pc1.a.test", "u1", {"100": 60})]
+    (data / "risk_exposure_ENT.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    return data
+
+
+def test_json_adds_exactly_one_file(tmp_path):
+    data = _data(tmp_path)
+    before = _files(tmp_path)
+    out = tmp_path / "out.json"
+    assert ae.main(["--region", "ENT", "--data", str(data), "--json", str(out)]) == 0
+    after = _files(tmp_path)
+    assert set(after) - set(before) == {out} and all(after[k] == v for k, v in before.items())
+    assert json.loads(out.read_text())["items"][0]["key"] == "pc1:100"
+
+
+def test_summary_only_json_has_no_host_names(tmp_path):
+    data = _data(tmp_path)
+    out = tmp_path / "out.json"
+    assert ae.main(["--region", "ENT", "--data", str(data), "--summary-only", "--json", str(out)]) == 0
+    assert "pc1" not in out.read_text()
+
+
+def test_json_may_not_point_into_the_data_folder(tmp_path):
+    data = _data(tmp_path)
+    before = _files(tmp_path)
+    for target in (data / "quarantine_state_ENT.json", data / "risk_exposure_ENT.jsonl", data / "new.json"):
+        assert ae.main(["--region", "ENT", "--data", str(data), "--json", str(target)]) == 2
+    assert _files(tmp_path) == before
+
+
+def test_plugin_in_no_export_record_is_an_exception():
+    # the record is fresh, but it does not carry plugin 100: nothing says this key is still true
+    rep = build(state(pending("pc1.a.test", "u1", ["100"])), [rec("pc1.a.test", "u1", {"200": 1})])
+    item = key(rep, "pc1:100")
+    assert item["class"] == "exception" and item["reasons"] == ["X-NO-FINDING"]
+
+
+def test_only_retiring_records_and_none_carries_the_plugin_is_an_exception():
+    rep = build(state(pending("pc1.a.test", "u1", ["100"])),
+                [rec("pc1.a.test", "u1", {"200": 1}, would=["u1"])])
+    item = key(rep, "pc1:100")
+    assert item["class"] == "exception" and "X-NO-FINDING" in item["reasons"]
+
+
+def test_export_from_another_run_is_refused(tmp_path):
+    for run_ts in (None, "2026-12-14T07:00:00+00:00", "2026-12-13T05:00:00+00:00"):
+        line = rec("pc1.a.test", "u1", {"100": 1}, run_ts=run_ts)
+        if run_ts is None:
+            del line["run_timestamp"]
+        sub = tmp_path / str(abs(hash(run_ts)))
+        sub.mkdir()
+        assert ae.main(["--region", "ENT", "--data", str(_data(sub, lines=[line]))]) == 2, run_ts
+
+
+def test_export_lines_from_two_runs_are_refused(tmp_path):
+    lines = [rec("pc1.a.test", "u1", {"100": 1}), rec("pc2.a.test", "u2", {"100": 1}, run_ts="2026-12-14T04:00:00+00:00")]
+    assert ae.main(["--region", "ENT", "--data", str(_data(tmp_path, lines=lines))]) == 2
+
+
+def test_state_without_a_snapshot_is_refused(tmp_path):
+    for st in ({"approvals": {}}, {"snapshot": {"timestamp": RUN}}, {"snapshot": {"status": {"pending_approval": []}}}):
+        sub = tmp_path / str(len(json.dumps(st)))
+        sub.mkdir()
+        assert ae.main(["--region", "ENT", "--data", str(_data(sub, st=st))]) == 2, st
+
+
+def test_empty_pending_list_is_a_legitimate_report(tmp_path, capsys):
+    assert ae.main(["--region", "ENT", "--data", str(_data(tmp_path, st=state()))]) == 0
+
+
+def test_mixed_tenable_os_guess_is_a_badge_not_x_os():
+    rep = build(state(pending("pc1.a.test", "u1", ["100"])),
+                [rec("pc1.a.test", "u1", {"100": 1}, tos="Linux Kernel 5.4\nMicrosoft Windows 10")])
+    item = key(rep, "pc1:100")
+    assert item["class"] == "clear" and "B-OS-AMBIGUOUS" in item["badges"]
+
+
+def test_summary_shows_both_timestamps():
+    rep = build(state(pending("pc1.a.test", "u1", ["100"])), [rec("pc1.a.test", "u1", {"100": 1})])
+    assert rep["summary"]["snapshot_timestamp"] == RUN and rep["summary"]["export_run_timestamp"] == RUN_START
 
 
 def test_plugin_held_only_by_a_record_supersession_would_retire_is_x_stale_identity():
