@@ -91,21 +91,30 @@ It checks the plan's groups against the fake list and the production settings it
 | wrong_type | fake Quarantine WS group (it is a server) | **depends on the code**, see below |
 | both_tiers | fake Quarantine WS **and** SVR groups | **depends on the code**, see below |
 
-**What the last two rows do depends on the code under test and on the account.** On `armor` main a REMOVE is aimed by
-the host's classification when the host is in this run's Tenable inventory, and by which roster holds it when it is
-not. In AD, removing a non-member returns `0x80072035`, which main does not treat as "already done": that REMOVE is
-logged as a **failure**, writes a `*_failed` audit record and makes the run exit 1. So on main:
+**What the last two rows do depends on which code is in the install you point `--source` at.**
 
-- `wrong_type`: choose a server account that **is in Tenable** to see the misaimed REMOVE fail (exit 1, membership
-  unchanged); choose one that is **not in Tenable** to see it removed correctly from the workstation group.
-- `both_tiers`: a host in the inventory as a server is removed from the server group on the first run, then every later
-  REMOVE aimed at that group fails and the workstation membership is never removed (no convergence). A host not in
-  Tenable is removed from the server group on the first run and the workstation group on the next (two runs).
-- A host whose target is Quarantine gets no REMOVE at all, so do not use a vulnerable approved host for these rows.
+*On `phase1/prod-hardening` (release fixes merged):* removes are roster-driven, so each account is removed from the
+group that actually holds it regardless of its type, and a "not a member" refusal (`0x80072035`) is verified on the pinned
+domain controller before being treated as success.
+- `wrong_type`: removed from the workstation group in one run.
+- `both_tiers`: the `member of both groups of one tier` WARNING, then two REMOVEs, one per group, in one run.
+- Expect `Already Absent` in the report only if something removed an account before the run; a host that is simply not a
+  member is verified, not assumed.
+- A DC is pinned once for the whole run (`Domain controller pinned` line); if `domain_controllers` is configured and none
+  is usable the run raises, which is a finding about that list.
 
-Roster-driven removes, the verified remove, DC pinning and the "member of both groups of one tier" WARNING exist only in
-the release fixes of `armor-iii` (phase1 plan section 6), not on main. An exit 1 from these two rows on main is the
-expected finding, not a harness fault. Put each account's Tenable presence and type in your own notes before seeding.
+*On unmodified `armor` main:* a REMOVE is aimed by the host's classification when it is in this run's Tenable
+inventory, and by which roster holds it when it is not. AD answers a removal of a non-member with `0x80072035`, which main
+does not treat as "already done": that REMOVE is logged as a **failure**, writes a `*_failed` audit record and makes the
+run exit 1.
+- `wrong_type`: a server that **is in Tenable** gets a misaimed REMOVE that fails (exit 1, membership unchanged); one
+  **not in Tenable** is removed correctly from the workstation group.
+- `both_tiers`: an inventory server is removed from the server group on the first run, then every later REMOVE aimed at
+  that group fails and the workstation membership is never removed. A host not in Tenable needs two runs.
+
+On either, a host whose target is Quarantine gets no REMOVE, so do not use a vulnerable approved host for these rows,
+and note each account's Tenable presence and type before seeding. An exit 1 from these rows on main is the expected
+finding, not a harness fault.
 
 Adds will also appear for real hosts whose phase is Pre-Quarantine; those land in the fake Pre-Q groups, which is
 the point. Quarantine adds happen for every host that is both overdue and already approved in the copied `data\` state, whatever `approve_pending` says; the pre-flight refuses `approve_pending = true`, so no new bulk approval is made.
@@ -121,13 +130,13 @@ Extra arguments such as `--debug` pass to `main.py`. Exit 0 is clean,
 
 ## 5. What to look at afterwards (all under the sandbox)
 
-- `logs\armor_iii_CON_<date>.jsonl`: AD add/remove success and failure lines (any `0x80072035`), plus, only on code that has them, `Domain controller pinned`, `(verified)` and the both-groups WARNING; and the execution report (Skipped Offline, Failed counts; the `[Reconciliation]` block should be all balanced).
+- `logs\armor_iii_CON_<date>.jsonl`: AD add/remove success and failure lines (any `0x80072035`); on the integration branch also `Domain controller pinned`, `(verified)` and the both-groups WARNING; and the execution report (Skipped Offline, Failed counts; the `[Reconciliation]` block should be all balanced).
 - `logs\audit_CON_<date>.jsonl`: one `released`/`released_pre_q` record per successful REMOVE, `*_failed` records for failures.
 - `utils\seed_fake_groups.ps1 -Mode Report -Plan plan.json -FakeGroups fakes.toml -Source D:\armor -Out after.csv` and diff with `before.csv`: the release account gone and the offline one still there; the other two per the table above.
 - `data\quarantine_state_CON.json` in the sandbox: the released host's approvals gone; the offline host's kept.
 - `data\risk_exposure_CON.jsonl`: `ad_current_groups`, `ad_group_state`, `reconciliation_actions` for the seeded hosts.
 - `squire\CON_SQUIRE_Data.json`: written here, not live.
-- A second `run` should plan nothing for hosts that were handled (offline excepted, and `both_tiers` on main, which needs two runs): convergence.
+- A second `run` should plan nothing for hosts that were handled (offline excepted; on unmodified main also `both_tiers`, which needs two runs): convergence.
 
 Run `utils` verifiers by pointing them at the sandbox only if their path options allow; otherwise read the files above.
 
