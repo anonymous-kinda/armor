@@ -116,3 +116,16 @@ def test_agent_and_agentless_identity_each_compared_against_its_own_row():
     report = compare(raw, export)
     assert fails(report) == []
     assert report.compared["tenable.field_parity"] == 2
+
+
+def test_virtual_host_with_no_reported_uuid_matches_its_own_empty_uuid_row():
+    # A virtual host keyed vw:... whose Tenable row carried no UUID beside another
+    # identity of the same short name: its own row is the empty-uuid one.
+    virtual = "vw:host1.example.test"
+    raw = [row(NEW_UUID, "100", NEW_FIRST), row("", "100", OLD_FIRST)]
+    vw_vuln = dict(vuln(virtual, "100", OLD_DT), tenable_reported_uuid="")
+    export = [exported_asset(NEW_UUID, [vuln(NEW_UUID, "100", NEW_DT)]),
+              exported_asset(virtual, [vw_vuln])]
+    report = compare(raw, export)
+    assert report.compared["tenable.field_parity"] == 2
+    assert not any(f.check == "tenable.presence" for f in report.findings)

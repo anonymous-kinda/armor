@@ -256,11 +256,11 @@ def _matching_row(live_rows: Sequence[Dict[str, Any]], vuln: Dict[str, Any]) -> 
     return live_rows[0]
 
 
-# Keys the inventory synthesises when Tenable reported no UUID (an agentless scan).
-# The finding normally keeps an empty uuid (only the asset gets the key); either
-# way, such a finding's own live row is one with no uuid. "vw:" is not here: a virtual
-# host keeps the UUID Tenable sent in tenable_reported_uuid.
-_NO_UUID_PREFIXES = ("dns:", "netbios:", "ip:")
+# Keys the inventory synthesises. With no tenable_reported_uuid, Tenable sent no UUID
+# for the finding (an agentless scan, or a virtual host whose row had none), so its
+# own live row is one with no uuid. A virtual host that did report one keeps it in
+# tenable_reported_uuid and is matched on that.
+_NO_UUID_PREFIXES = ("vw:", "dns:", "netbios:", "ip:")
 
 
 def _same_uuid(row: Dict[str, Any], vuln: Dict[str, Any]) -> bool:
