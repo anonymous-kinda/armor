@@ -90,13 +90,13 @@ python utils/preview_run.py --region CON
 **Before you trust any of that output, prove the tooling itself is honest:**
 
 ```bash
-python utils/selftest.py        # must print 24/24 and SELFTEST PASSED
+python utils/selftest.py        # must print 30/30 and SELFTEST PASSED
 ```
 
 The verification tools in `utils/` deliberately re-implement the rules a second time rather than
 importing them, so they can catch the engine being wrong. The cost is that an engine change the
 tools haven't tracked shows up as a **false failure on a perfectly good run**. `selftest.py` is
-what tells those apart. Anything less than 24/24 means *the tooling* is stale — fix that before
+what tells those apart. Anything less than 30/30 means *the tooling* is stale — fix that before
 you believe a single FAIL it reports.
 
 ### Exit codes
