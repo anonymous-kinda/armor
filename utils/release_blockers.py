@@ -24,8 +24,9 @@ the END state (successful adds/removes folded in - and in a preview every
 intercepted write "succeeds"), so BEFORE = END + groups with an executed REMOVE
 - groups with an executed ADD, read from each host's `reconciliation_actions`.
 Hosts that left Tenable entirely ("ghost hosts") have no export line; they are
-recovered from the sandbox audit log instead, which records only the tier, not
-the group. A ghost whose REMOVE was dropped for NO GROUP CONFIGURED leaves no
+recovered from the sandbox audit log instead. A successful or offline-skipped
+release record names only the tier in its action (`released`/`released_pre_q`);
+failed and verified-already-absent records also carry `group_name`. A ghost whose REMOVE was dropped for NO GROUP CONFIGURED leaves no
 audit record and is NOT listed. preview_run clears a reused sandbox's earlier
 audit and export files, so the log holds one run.
 
@@ -35,20 +36,18 @@ Reasons, one per host:
   blocked_offline        Quarantine REMOVE skipped: host did not answer
   blocked_ad_error       group or computer DN could not be resolved / AD refused
   blocked_no_group_config  no group configured for the REMOVE
-  unclear_group_filing   the REMOVE is aimed at the group the host's TYPE implies, but
-                         the export does not show the host in it. Two causes look
-                         identical here: the host is filed only in the OTHER group of
-                         that tier (real AD refuses, 0x80072035, host stays), or it is
-                         in BOTH groups (the remove works, the host stays in the other).
-                         Either way it is not a clean release. A preview cannot show
-                         the first: it intercepts the write and reports success.
-  blocked_offline        Quarantine REMOVE skipped: host did not answer
-  blocked_ad_error       group or computer DN could not be resolved / AD refused
-  blocked_no_group_config  no group configured for the REMOVE
-  unclear_group_filing    REMOVE is aimed at the group the host's TYPE implies, but the
-                         host is filed in the other group of that tier; real AD refuses
-                         it (0x80072035) and the host stays. A preview cannot show that
-                         failure - it intercepts the write and reports success
+  unclear_group_filing   only from code that picks a REMOVE's group by the host's
+                         TYPE (unmodified armor main). The reconciler on this branch
+                         is roster-driven - one REMOVE per group whose roster holds
+                         the host (_build_removes) - so its exports do not produce
+                         this reason. It means: an executed REMOVE of one group of a
+                         tier, while END still holds the OTHER group of that tier and
+                         no REMOVE of it was planned. Two causes look identical: the
+                         host is filed only in the other group (real AD refuses,
+                         0x80072035, host stays), or it is in BOTH (the remove works,
+                         the host stays in the other). `groups_before_possible` lists
+                         both. Either way it is not a clean release. A preview cannot
+                         show the first: it intercepts the write and reports success.
   stays_open_findings    in Quarantine and still has findings at Quarantine phase
   stays_pending_approval in Pre-Q, overdue, waiting for a human approval
   stays_aging            in Pre-Q, findings still ageing
@@ -110,18 +109,22 @@ def _tier_of(group: str, names: Dict[str, str]) -> str:
 
 def _before_groups(winner: Dict[str, Any], actions: List[Dict[str, str]],
                    names: Dict[str, str]) -> "tuple[List[str], List[str]]":
-    """(groups the host was in when the run started, REMOVEs aimed at the wrong group).
+    """(groups the host was in when the run started, REMOVEs whose group is ambiguous).
 
     `ad_current_groups` is the END state: Pipeline folds a REMOVE in only if the
-    group was actually in the host's membership. So an executed REMOVE of group G
-    tells us where the host WAS only when END holds no other group of G's tier;
-    if it does, G was never a membership - the reconciler picks the group from the
-    host's type, the host is filed in the other group of that tier, and the REMOVE
-    is a no-op in the preview and a 0x80072035 failure in real AD.
+    group was actually in the host's membership. An executed REMOVE of group G
+    therefore puts G back into BEFORE - except in one shape: END still holds the
+    other group of G's tier and NO REMOVE of that group was planned. A roster-driven
+    reconciler (this branch) never leaves that shape, because it plans a REMOVE for
+    every group of the tier whose roster holds the host. Code that picks the group
+    by host TYPE does: the host was filed only in the other group (the REMOVE is a
+    no-op in the preview, 0x80072035 in real AD) or in both (the REMOVE worked). G is
+    then returned as ambiguous, not added to BEFORE.
     """
     end = list(winner.get("ad_current_groups") or [])
     groups = list(end)
-    wrong: List[str] = []
+    removed = {a["group"] for a in actions if a["verb"] == "REMOVE" and a["group"]}
+    ambiguous: List[str] = []
     for a in actions:
         if not a["group"]:
             continue
@@ -129,13 +132,15 @@ def _before_groups(winner: Dict[str, Any], actions: List[Dict[str, str]],
             continue
         if a["verb"] == "REMOVE" and a["group"] not in groups:
             tier = _tier_of(a["group"], names)
-            if tier and any(_tier_of(g, names) == tier for g in end):
-                wrong.append(a["group"])
+            unplanned_sibling = [g for g in end if g != a["group"] and tier
+                                 and _tier_of(g, names) == tier and g not in removed]
+            if unplanned_sibling:
+                ambiguous.append(a["group"])
             else:
                 groups.append(a["group"])
         elif a["verb"] == "ADD" and a["group"] in groups:
             groups.remove(a["group"])
-    return groups, wrong
+    return groups, ambiguous
 
 
 def _evidence(records: List[Dict[str, Any]], stale_days: int) -> Dict[str, Any]:
@@ -249,7 +254,11 @@ def build_report(export: List[Dict[str, Any]], audit: List[Dict[str, Any]], name
         hosts.append({
             "host": key, "ghost": False, "reason": reason, "flags": sorted(set(flags)),
             "phase": winner.get("lifecycle_phase"), "asset_type": winner.get("asset_type", ""),
-            "groups_before": before, "is_online": winner.get("is_online"),
+            "groups_before": before,
+            # Every BEFORE the evidence allows: one entry when it is certain; with an
+            # ambiguous type-picked REMOVE, also the "filed in both groups" reading.
+            "groups_before_possible": [sorted(before)] + ([sorted(set(before) | set(wrong))] if wrong else []),
+            "is_online": winner.get("is_online"),
             "pre_quarantine_reason": winner.get("pre_quarantine_reason", ""),
             "prior_failures": prior.get(key, 0),
             "evidence": _evidence(records, stale_days),
@@ -271,7 +280,7 @@ def build_report(export: List[Dict[str, Any]], audit: List[Dict[str, Any]], name
         flags = ["not_in_tenable"] + (["prior_remove_failed"] if prior.get(host) else [])
         hosts.append({
             "host": host, "ghost": True, "reason": reason, "flags": flags, "phase": None,
-            "asset_type": "", "groups_before": [], "is_online": False if reason == "blocked_offline" else None,
+            "asset_type": "", "groups_before": [], "groups_before_possible": [[]], "is_online": False if reason == "blocked_offline" else None,
             "pre_quarantine_reason": "", "prior_failures": prior.get(host, 0),
             "evidence": {"findings": 0, "oldest_age_days": None, "last_seen_days_min": None,
                          "last_seen_days_max": None, "freshness": "none"},
@@ -310,13 +319,20 @@ def render(report: Dict[str, Any], summary_only: bool = False) -> str:
         rows = []
         for h in report["hosts"]:
             e = h["evidence"]
-            rows.append((h["reason"], h["host"], ",".join(h["groups_before"]) or "-", e["freshness"],
+            rows.append((h["reason"], h["host"], _groups_cell(h), e["freshness"],
                          e["findings"], e["oldest_age_days"] if e["oldest_age_days"] is not None else "-",
                          f"{e['last_seen_days_min']}-{e['last_seen_days_max']}" if e["last_seen_days_min"] is not None else "-",
                          ",".join(h["flags"]) or "-"))
         out += ["", "Per host:", C.table(
             ["reason", "host", "groups", "freshness", "findings", "oldest_age", "last_seen_days", "flags"], rows)]
     return "\n".join(out)
+
+
+def _groups_cell(h: Dict[str, Any]) -> str:
+    possible = h.get("groups_before_possible") or [h["groups_before"]]
+    first = ",".join(h["groups_before"]) or "-"
+    others = [",".join(p) or "-" for p in possible[1:]]
+    return first + (f" (or {' or '.join(others)})" if others else "")
 
 
 def main(argv: Optional[List[str]] = None) -> int:

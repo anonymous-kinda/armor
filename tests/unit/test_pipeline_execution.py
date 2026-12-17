@@ -855,6 +855,44 @@ class TestPipelineRunAnalytics(unittest.TestCase):
 
 
 
+    @patch('src.core.pipeline.SnapshotManager')
+    @patch('src.core.pipeline.EligibilityEngine')
+    @patch('src.core.pipeline.EtpManager')
+    @patch('src.core.pipeline.AssetInventory')
+    @patch('src.utils.network_utils.is_system_online')
+    def test_supersession_counts_reach_the_structured_report_record(
+        self, mock_online, mock_inv_cls, mock_etp_cls, mock_engine_cls, mock_snapshot_cls
+    ):
+        """The text summary carries the supersession lines; the structured
+        record Elastic reads must carry the same four numbers, so a dashboard
+        can see how many identities were (or would have been) superseded."""
+        pipeline = Pipeline(
+            self.config, self.tenable, self.ad, self.approvals, self.audit,
+            self.circuit, None, "1", region="CON",
+        )
+        mock_repo = mock_inv_cls.return_value
+        mock_repo.dropped_no_identifier = 0
+        mock_repo.duplicates_collapsed = 0
+        mock_repo.superseded_findings = 3
+        mock_repo.superseded_assets = 1
+        mock_repo.would_supersede_assets = 2
+        mock_repo.would_supersede_findings = 7
+        mock_repo.assets = {}
+        pipeline.repo = mock_repo
+        self.tenable.get_vulnerabilities.return_value = []
+        mock_online.return_value = True
+
+        with self.assertLogs("src.core.pipeline", level="INFO") as logs:
+            pipeline.execute("CON")
+
+        [record] = [r for r in logs.records
+                    if r.getMessage().startswith("Execution report generated")]
+        self.assertEqual(record.superseded_assets, 1)
+        self.assertEqual(record.superseded_findings, 3)
+        self.assertEqual(record.would_supersede_assets, 2)
+        self.assertEqual(record.would_supersede_findings, 7)
+
+
 class TestPhase6WriteBack(unittest.TestCase):
     """Phase 6 observes three things the export previously could not show: was
     the host reachable, which AD groups is it ACTUALLY in, and what did this

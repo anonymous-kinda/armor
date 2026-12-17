@@ -47,7 +47,8 @@ are internalised, and makes no sense at all otherwise.
 
 ### What it reads
 
-- **Tenable.sc** — one repository per region, over the API.
+- **Tenable.sc** — one or more repositories per region (`[regions.<R>].repository_id`, e.g. `"2"`
+  or `"2, 9"`), fetched in one query over the API.
 - **Active Directory** — computer objects (OS, OU, creation date, group membership), group rosters,
   and VIP user objects.
 - `src/config/settings.toml` — every tunable. Thresholds, group names, exemptions, region config.
@@ -66,7 +67,7 @@ are internalised, and makes no sense at all otherwise.
 ### What must exist or the run fails
 
 Four AD security groups per region (quarantine + pre-quarantine, each for servers and
-workstations), a Tenable repository ID, valid credentials, and a parseable `settings.toml`. Any of
+workstations), at least one Tenable repository ID, valid credentials, and a parseable `settings.toml`. Any of
 these missing is a hard failure, by design — see Part 3.
 
 ---
@@ -89,13 +90,13 @@ python utils/preview_run.py --region CON
 **Before you trust any of that output, prove the tooling itself is honest:**
 
 ```bash
-python utils/selftest.py        # must print 21/21 and SELFTEST PASSED
+python utils/selftest.py        # must print 24/24 and SELFTEST PASSED
 ```
 
 The verification tools in `utils/` deliberately re-implement the rules a second time rather than
 importing them, so they can catch the engine being wrong. The cost is that an engine change the
 tools haven't tracked shows up as a **false failure on a perfectly good run**. `selftest.py` is
-what tells those apart. Anything less than 21/21 means *the tooling* is stale — fix that before
+what tells those apart. Anything less than 24/24 means *the tooling* is stale — fix that before
 you believe a single FAIL it reports.
 
 ### Exit codes
@@ -137,7 +138,9 @@ scope," which means "remove from quarantine." A config file that half-parsed loo
 with no exemptions.
 
 These all stop the run: LDAP query execution, group roster reads, computer lookups, config load,
-ETP load, state file load, and a Tenable fetch where every record failed to parse.
+ETP load, state file load, a Tenable fetch where every record failed to parse, a configured
+repository that contributed no finding (see "Far fewer assets than expected"), and a configured
+`domain_controllers` list in which no DC is usable (`NoUsableDomainControllerError`).
 
 > **If you are tempted to add a fallback return value to any of those, don't.** Each one is
 > load-bearing precisely because the "safe-looking" default is the dangerous one. This is the single
@@ -194,6 +197,13 @@ trusting it. Add `--tenable --ad` to compare against the live systems.
 
 ### A machine wasn't released after it was patched
 
+First ask the read-only report, which names the reason for every host a release is stuck on:
+
+```bash
+python utils/preview_run.py --region CON --assume-online --sandbox <scratch dir>   # reads live, writes nothing
+python utils/release_blockers.py --region CON --sandbox <scratch dir>
+```
+
 Check whether it was **online**. Releasing from full Quarantine requires the host to answer a
 network check first, because a powered-off machine is indistinguishable from a fixed one, and
 releasing on no evidence is the worse error. An offline host keeps its quarantine and is retried on
@@ -201,6 +211,20 @@ every future run — it will resolve itself once the machine comes back. Look fo
 the report, or `is_online: false` on the host's export line.
 
 Note this gate applies to **Quarantine** removals only. Pre-Quarantine releases are not gated.
+
+Other causes:
+
+- **The remove failed.** A remove AD answers with "not a member" (`0x80072035` and similar) is
+  checked again on the same domain controller. Verified absent counts as released
+  (`Already Absent (verified)` in the report). Still a member, a different object of the same name
+  (`identity_mismatch`) or membership only through a nested group (`nested_membership`) is a
+  failure and the run exits 1. A nested-only member fails on every run until the nesting is fixed in
+  AD. The `*_failed` audit record carries the reason, the DC and the AD error text.
+- **A stale Tenable agent identity is holding it.** After a re-image, Tenable can keep returning the
+  old agent UUID's frozen findings. See "A machine is added and removed on alternating runs".
+- **Approvals are kept until the whole release completes.** A host's approvals and snapshot rows are
+  removed only when every planned removal for it succeeded and its target this run is Compliant.
+  A host that left Pre-Quarantine but is still waiting on an offline Quarantine removal keeps them.
 
 ### A machine is added and removed on alternating runs (flapping)
 
@@ -212,6 +236,22 @@ host's export line, or search the log for collision warnings.
 The other possibility is genuinely two different machines in different domains with the same short
 name — only one of which ARMOR can act on. The per-host field is what distinguishes these.
 
+**Re-imaged machines.** A re-image gives the Tenable agent a new UUID while Tenable keeps returning
+the old UUID's findings, frozen at their last scan, and the more severe of the two wins. The
+setting `[quarantine].supersede_stale_agents` controls this:
+
+- `false` (shipped default): nothing changes. Provable pairs (same AD name, a corroborating FQDN,
+  NetBIOS, MAC or IP, and the old identity last seen before the new one first appeared) are only
+  reported: on the survivor's `would_supersede_identities` in the export, as an INFO log line, and as
+  the report line `Would Supersede (setting off, nothing removed): N identities (M findings)`.
+- `true`: the old identity is removed before evaluation and recorded on the survivor's
+  `superseded_identities`; the report line is `Superseded Agent Identities: N (M findings dropped)`.
+  The host then evaluates on its current findings only, and its aging clock restarts at Tenable's
+  first-seen date for the new identity.
+
+Read the would-supersede list for a few runs before turning it on. `verify_state_consistency.py`
+checks both lists against the export (`state.supersession`, `state.supersession_missed`).
+
 ### Far fewer assets than expected
 
 This is the dangerous one, because a short fetch looks exactly like a smaller fleet, and a smaller
@@ -221,8 +261,14 @@ The system already defends this: if the record count comes back materially below
 was available, it **raises** rather than proceeding. Only a very small shortfall (under 1%) is
 allowed to degrade instead, because that is observed in normal operation.
 
+With several repositories in one region, a repository that returns nothing does **not** shorten
+the fetch (the others still fill it), yet every host only it reports would read as remediated. So
+the run also **raises** if any configured repository contributed no usable finding. The log line
+`Records fetched per repository` shows each repository's count. If findings arrived but none names
+its repository, the check cannot run; it warns and continues.
+
 If asset counts dropped without a raise, check `count_funnel.py` for an unexplained residual, and
-confirm the region's repository ID hasn't changed.
+confirm the region's repository IDs haven't changed.
 
 ### `[Reconciliation]` shows fewer than 10/10
 
@@ -258,6 +304,14 @@ blocked on a firewall or on the hosts themselves), not at the fleet.
 - **Duplicate keys**: the GUI's TOML writer is regex-based, not a real parser. On a CRLF checkout a
   mis-anchored pattern can append duplicates instead of replacing. Also: keep values on one line —
   no multi-line arrays or nesting.
+- **Bad `repository_id`**: one id or several separated by commas (`"2"`, `"2, 9"`). An empty
+  entry, a non-number or a repeated id stops the run for that region. A blank value is allowed for a
+  region that is never run.
+- **Bad `domain_controllers`**: an optional single-line list of DC FQDNs in priority order, in the
+  `[regions.<R>]` block. An `LDAP://` prefix, a port, a slash or whitespace is refused at load.
+  Empty or absent means pick one DC automatically and use it for the whole run.
+- **`supersede_stale_agents` is not true or false**: it must be a real TOML boolean; `"false"` in
+  quotes is refused.
 - **Bad `virtual_host_pattern`**: this regex is compiled at config load and an invalid one raises
   deliberately. Write it as a TOML *literal* string (single quotes), one line, with no `#` in it.
 
@@ -280,6 +334,18 @@ A wide LDAP query ran unpaged. Every query must go through the paged command pat
 appears partway through iterating results, not at execution, which makes it look like a data
 problem rather than a query-construction one. Narrow lookups keep working in the same process,
 which is why this can look intermittent.
+
+### AD errors: `0x80072035` on a release
+
+AD refuses to remove a member that is not a direct member, and the answer looks the same whether the
+host is already gone or something else is wrong. Every AD read and write of a run goes to one
+domain controller (named on the report's `Domain Controller:` line), and the remove is verified on
+that DC before it counts as done. A WARNING `Computer is not a member of group (verified) - treating
+as success` is normal; a failed remove names its reason (`still_member`, `identity_mismatch`,
+`nested_membership`, `verification_failed`, `ad_error`) in the log and in the audit record.
+
+If no configured DC is usable (does not answer, is read-only, or is in another domain), the run
+stops with `NoUsableDomainControllerError` before any AD write.
 
 ### AD errors: intermittent COM failures on later queries
 

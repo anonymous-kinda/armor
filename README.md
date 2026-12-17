@@ -147,7 +147,7 @@ credentials come from encrypted local storage (Fernet + Windows DPAPI) or enviro
 The rules are implemented **twice**. The tools in [`utils/`](utils/README.md) re-derive the
 eligibility and reconciliation logic independently, deliberately spelling out constants rather than
 importing them from `src/`, precisely so the two cannot agree by construction. `utils/selftest.py`
-plants known defects and checks each is caught; it must report **21/21**.
+plants known defects and checks each is caught; it must report **24/24**.
 
 Every run also emits **ten conservation identities** — arithmetic like *records fetched = records
 parsed + parse failures*, where the two sides come from genuinely independent sources, so a counter

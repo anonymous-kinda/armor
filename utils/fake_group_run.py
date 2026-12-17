@@ -201,7 +201,16 @@ def _rewrite_groups_and_squire(text: str, region: str, groups: dict, squire_dir:
 
 
 def build_sandbox(source: Path, sandbox: Path, region: str, fake_file: Path) -> Path:
+    raw = str(sandbox)
     source, sandbox = Path(source), Path(sandbox)
+    # Refused here, before anything is created or copied. The squire_export_dir
+    # written below is a TOML literal string ('...'), which cannot hold a quote,
+    # and preflight refuses a UNC squire dir as outside the sandbox - so either
+    # path used to fail only after the install had been copied into it.
+    if raw.startswith(("\\\\", "//")) or str(sandbox.resolve()).startswith(("\\\\", "//")):
+        raise PreflightError("sandbox must be on a local path, not a UNC path - refusing")
+    if "'" in raw or "'" in str(sandbox.resolve()):
+        raise PreflightError("sandbox path must not contain ' (it is written into settings.toml as a literal string) - refusing")
     if source.resolve() == sandbox.resolve() or sandbox.resolve().is_relative_to(source.resolve()):
         raise PreflightError("sandbox must be a separate directory outside the install")
     if sandbox.exists():
