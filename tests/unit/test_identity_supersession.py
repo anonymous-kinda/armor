@@ -164,3 +164,43 @@ def test_true_is_read(tmp_path):
 def test_non_boolean_raises(tmp_path, raw):
     with pytest.raises(Exception):
         _load(tmp_path, f"[quarantine]\nsupersede_stale_agents = {raw}\n")
+
+
+# --- Pipeline wiring ---------------------------------------------------------
+
+@pytest.mark.parametrize("setting,expected", [(True, True), (False, False), ("yes", False)])
+def test_pipeline_passes_setting_to_inventory(setting, expected):
+    """The setting must reach AssetInventory, and only a real True turns it on
+    (a MagicMock config answers truthy to everything)."""
+    from unittest.mock import MagicMock, patch
+    from src.core.pipeline import Pipeline
+
+    config = MagicMock()
+    config.get_supersede_stale_agents.return_value = setting
+    with patch("src.core.pipeline.AssetInventory") as inv_cls:
+        Pipeline(config, MagicMock(), MagicMock(), MagicMock(), MagicMock(),
+                 MagicMock(), None, "1", region="CON")
+    assert inv_cls.call_args.kwargs["supersede_stale_agents"] is expected
+
+
+def test_three_identities_two_stale_both_removed_when_on():
+    vulns = [
+        _vuln("a", "100", T0, T0 + timedelta(days=10)),
+        _vuln("b", "100", T0 + timedelta(days=20), T0 + timedelta(days=30)),
+        _vuln("c", "100", T0 + timedelta(days=40), T0 + timedelta(days=50)),
+    ]
+    inv = AssetInventory(supersede_stale_agents=True)
+    inv.build_inventory(vulns)
+    assert set(inv.assets) == {"c"}
+    assert inv.superseded_assets == 2
+
+
+def test_middle_identity_overlapping_newest_is_left_alone():
+    vulns = [
+        _vuln("a", "100", T0, T0 + timedelta(days=10)),
+        _vuln("b", "100", T0 + timedelta(days=20), T0 + timedelta(days=45)),
+        _vuln("c", "100", T0 + timedelta(days=40), T0 + timedelta(days=50)),
+    ]
+    inv = AssetInventory(supersede_stale_agents=True)
+    inv.build_inventory(vulns)
+    assert set(inv.assets) == {"b", "c"}
