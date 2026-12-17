@@ -179,8 +179,36 @@ def test_remove_aimed_at_wrong_group_is_blocked_not_released():
 
 
 def test_host_in_both_groups_of_one_tier_is_not_a_clean_release():
-    rep = run([asset("a", "Compliant", ["SVR_Q"], ["REMOVE WS_Q: EXECUTED"])])
-    assert one(rep, "a")["reason"] == "unclear_group_filing"
+    # Roster-driven reconciler: a host in BOTH groups of one tier gets one REMOVE per
+    # group. One went through, the other failed, so END still holds SVR_Q. Both
+    # groups were memberships before the run - neither REMOVE is "aimed wrong".
+    rep = run([asset("a", "Compliant", ["SVR_Q"],
+                     ["REMOVE WS_Q: EXECUTED", "REMOVE SVR_Q: FAILED (Verification Failed)"])])
+    h = one(rep, "a")
+    assert h["reason"] == "blocked_ad_error"
+    assert sorted(h["groups_before"]) == ["SVR_Q", "WS_Q"]
+    assert "in_both_types_of_one_tier" in h["flags"]
+    assert h["groups_before_possible"] == [sorted(h["groups_before"])]
+
+
+def test_host_in_both_groups_of_one_tier_released_from_both_is_flagged():
+    rep = run([asset("a", "Compliant", [], ["REMOVE WS_Q: EXECUTED", "REMOVE SVR_Q: EXECUTED"])])
+    h = one(rep, "a")
+    assert h["reason"] == "would_release"
+    assert sorted(h["groups_before"]) == ["SVR_Q", "WS_Q"]
+    assert "in_both_types_of_one_tier" in h["flags"]
+
+
+def test_type_picked_remove_leaves_group_filing_ambiguous():
+    # Code that picks the REMOVE's group from the host's TYPE (unmodified armor main):
+    # END [SVR_Q] after an executed REMOVE WS_Q, with no REMOVE of SVR_Q, is what both
+    # "filed only in SVR_Q" and "filed in both" leave behind. Both are listed.
+    rep = run([asset("a", "Compliant", ["SVR_Q"], ["REMOVE WS_Q: EXECUTED"], typ="workstation")])
+    h = one(rep, "a")
+    assert h["reason"] == "unclear_group_filing"
+    assert h["groups_before"] == ["SVR_Q"]
+    assert h["groups_before_possible"] == [["SVR_Q"], ["SVR_Q", "WS_Q"]]
+    assert "SVR_Q (or SVR_Q,WS_Q)" in rb.render(rep)
 
 
 def test_tier_change_still_reconstructs_before():
