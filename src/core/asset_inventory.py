@@ -2,9 +2,10 @@ import json
 import logging
 import re
 from datetime import datetime
-from typing import Dict, List, Optional, Pattern
+from typing import Dict, List, Optional, Pattern, Set
 from pathlib import Path
 from dataclasses import asdict
+from src.core.identity_supersession import first_observed, resolve
 from src.models.asset_record import AssetRecord
 from src.models.vuln_record import VulnRecord
 from src.utils.host_identity import DEFAULT_VIRTUAL_HOST_PATTERN
@@ -31,7 +32,11 @@ class AssetInventory:
     Stateless: Builds fresh from Tenable data each run.
     """
     
-    def __init__(self, virtual_host_pattern: Optional[Pattern[str]] = None):
+    def __init__(
+        self,
+        virtual_host_pattern: Optional[Pattern[str]] = None,
+        supersede_stale_agents: bool = False,
+    ):
         """
         virtual_host_pattern: compiled, case-insensitive regex identifying
         virtual machines by dns_name (ConfigProvider.get_virtual_host_pattern()).
@@ -70,6 +75,15 @@ class AssetInventory:
         # and unanchored: a mistuned one silently overwrites real UUIDs across
         # the fleet, and a sudden jump in this number is the first symptom.
         self.virtual_assets: int = 0
+        # Agent-identity supersession ([quarantine].supersede_stale_agents).
+        # OFF by default: the stale record is only REPORTED (would_supersede_*),
+        # never removed. ON: removed and counted in superseded_*.
+        self._supersede = supersede_stale_agents is True
+        self._agent_keys: Set[str] = set()
+        self.superseded_assets: int = 0
+        self.superseded_findings: int = 0
+        self.would_supersede_assets: int = 0
+        self.would_supersede_findings: int = 0
 
     def build_inventory(self, vulnerabilities: List[VulnRecord]) -> None:
         """
@@ -84,7 +98,12 @@ class AssetInventory:
         self.dropped_no_identifier = 0
         self.duplicates_collapsed = 0
         self.virtual_assets = 0
-        
+        self.superseded_assets = 0
+        self.superseded_findings = 0
+        self.would_supersede_assets = 0
+        self.would_supersede_findings = 0
+        self._agent_keys = set()
+
         # Configured via [quarantine].virtual_host_pattern (see settings.toml
         # for the naming convention and the false-positive tuning note); the
         # default matches the production convention of "vw"/"vd" followed by
@@ -126,6 +145,7 @@ class AssetInventory:
             # 2. UUID
             elif vuln.uuid:
                 asset_key = vuln.uuid
+                self._agent_keys.add(asset_key)  # Tenable-reported UUID only
 
             # 3. DNS Name
             elif vuln.dns_name:
@@ -180,6 +200,8 @@ class AssetInventory:
             if len(self.assets[asset_key].vulnerabilities) == _before:
                 self.duplicates_collapsed += 1
             
+        self._resolve_stale_agent_identities()
+
         # Counted over self.assets - the inventory - rather than incremented as
         # assets are created, because build_inventory() deliberately does NOT
         # clear self.assets. Incrementing would describe only the latest build
@@ -211,8 +233,60 @@ class AssetInventory:
             self.duplicates_collapsed, self.dropped_no_identifier,
             extra={"duplicates_collapsed": self.duplicates_collapsed,
                    "dropped_no_identifier": self.dropped_no_identifier,
-                   "virtual_assets": self.virtual_assets},
+                   "virtual_assets": self.virtual_assets,
+                   "superseded_assets": self.superseded_assets,
+                   "superseded_findings": self.superseded_findings,
+                   "would_supersede_assets": self.would_supersede_assets,
+                   "would_supersede_findings": self.would_supersede_findings},
         )
+
+    def _resolve_stale_agent_identities(self) -> None:
+        """
+        Find Tenable agent identities that are provably a stale earlier image of
+        another (re-imaged machine; rules in identity_supersession). With
+        supersession ON the stale record is removed and recorded on the
+        survivor. With it OFF (default) nothing changes: the pair is only
+        reported, on the survivor's would_supersede_identities and in the log.
+        """
+        agent_assets = [self.assets[k] for k in self._agent_keys if k in self.assets]
+        resolution = resolve(agent_assets)
+
+        for decision in resolution.supersessions:
+            stale, survivor, identity = decision.stale, decision.survivor, decision.identity
+            fields = {
+                "short_name": survivor.name,
+                "superseded_uuid": identity.uuid,
+                "superseded_last_seen": identity.last_seen.isoformat() if identity.last_seen else None,
+                "current_uuid": survivor.uuid,
+                "current_first_seen": first_observed(survivor).isoformat(),
+                "finding_count": identity.finding_count,
+                "matched_on": identity.matched_on,
+            }
+            if self._supersede:
+                del self.assets[stale.uuid]  # an agent asset's key IS its uuid
+                self._agent_keys.discard(stale.uuid)
+                survivor.superseded_identities.append(identity)
+                self.superseded_assets += 1
+                self.superseded_findings += identity.finding_count
+                logger.info("Superseded stale Tenable agent identity", extra=fields)
+            else:
+                survivor.would_supersede_identities.append(identity)
+                self.would_supersede_assets += 1
+                self.would_supersede_findings += identity.finding_count
+                logger.info(
+                    "Stale Tenable agent identity would be superseded "
+                    "(supersede_stale_agents is off; nothing removed)", extra=fields)
+
+        for declined in resolution.declined:
+            logger.info(
+                "Stale agent identity not superseded",
+                extra={
+                    "short_name": declined.survivor.name,
+                    "stale_uuid": declined.stale.uuid,
+                    "current_uuid": declined.survivor.uuid,
+                    "decline_reason": declined.reason,
+                },
+            )
 
     def export_to_json(
         self,

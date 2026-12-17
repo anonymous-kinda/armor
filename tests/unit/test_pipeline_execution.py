@@ -735,6 +735,10 @@ class TestPipelineRunAnalytics(unittest.TestCase):
         mock_repo = mock_inv_cls.return_value
         mock_repo.dropped_no_identifier = 2
         mock_repo.duplicates_collapsed = 0
+        mock_repo.superseded_findings = 0
+        mock_repo.superseded_assets = 0
+        mock_repo.would_supersede_assets = 0
+        mock_repo.would_supersede_findings = 0
         # Phase 1 derives its input totals from what Tenable returned, so the
         # fetch must be consistent with the inventory the mock reports: 5
         # findings parsed = 3 folded into assets + 2 with no usable identifier.
