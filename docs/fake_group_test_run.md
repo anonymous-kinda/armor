@@ -11,6 +11,8 @@ machine where the run happens and are never committed: the *fake list* and the *
 
 ## 0. Before you start
 
+- Names are compared as text. AD also resolves a group by `sAMAccountName`, so before the first run check by hand that none of the four fake groups shares a `sAMAccountName` or distinguished name with a live group.
+
 - The account running this must have write rights **only** on the fake groups, if AD delegation allows. The
   pre-flight protects the settings; delegation protects against everything else.
 - Tenable is read live (the run fetches real findings). SQUIRE's live input is not touched: its export goes to
@@ -49,7 +51,7 @@ pre_q_server      = "<FAKE_PREQ_SVR_GROUP>"
 python utils\fake_group_run.py build --region CON --fake-groups fakes.toml --sandbox D:\armor_fake_run --source D:\armor
 ```
 
-`--source` is the **production install** (required). Its settings must hold the real group names: they are what the fake list is proven disjoint from. Placeholders or empty names there make the pre-flight refuse.
+`--source` is the **production install** (required), not a dev checkout: the repository ships example group names in its own `settings.toml`, which this tool cannot tell from real ones. Its settings must hold the real group names: they are what the fake list is proven disjoint from. Placeholders or empty names there make the pre-flight refuse.
 
 This copies `src\`, `data\`, `enc\` and `.env` into the new directory (it refuses a directory that exists, or one
 inside the install), points the region's four groups at the fake ones, and sets the SQUIRE directory to
@@ -60,10 +62,13 @@ inside the install), points the region's four groups at the fake ones, and sets 
 - the SQUIRE directory is not inside the sandbox;
 - the sandbox is the install itself;
 - `approve_pending` is true for the region (a bulk approval would run);
-- the interpreter, started the way `run` starts it (isolated mode, `PYTHONPATH` dropped), would load `provider.py` or `settings.toml` from anywhere outside the sandbox. `run` also launches `main.py` that way.
+- another region still has groups configured in the sandbox;
+- (`run` only) the interpreter, started the way `run` starts it (isolated mode, `PYTHONPATH` dropped), would load `provider.py` or `settings.toml` from anywhere outside the sandbox. `run` also launches `main.py` that way.
 
-`python utils\fake_group_run.py check ...` repeats the pre-flight alone. `run` repeats it and only then starts
-`main.py`; a failure means nothing starts.
+`python utils\fake_group_run.py check ...` repeats the settings pre-flight alone. `run` repeats it, adds the import probe,
+and only then starts `main.py` (isolated mode, `PYTHONPATH` dropped); a failure means nothing starts. Only `--debug` and
+`--mock-data FILE` may be passed through, so a second `--region` cannot redirect the run. `build` also blanks the
+groups of every other region in the sandbox.
 
 ## 3. Record, then seed the groups
 
@@ -84,13 +89,21 @@ It checks the plan's groups against the fake list and the production settings it
 | wrong_type | fake Quarantine WS group (it is a server) | **depends on the code**, see below |
 | both_tiers | fake Quarantine WS **and** SVR groups | **depends on the code**, see below |
 
-**Which code is under test matters for the last two rows.** On `armor` main a REMOVE is aimed by the host's
-classification, and a "not a member" refusal is logged as success without verification. So `wrong_type` gets a REMOVE
-aimed at the *server* group it is not in (reported as success, membership unchanged), and `both_tiers` gets one REMOVE
-(server group) and converges only over a second run. Roster-driven removes, the verified-remove path, the `0x80072035`
-handling, DC pinning and the "member of both groups of one tier" WARNING exist only in the release fixes of `armor-iii`
-(see phase1 plan section 6), not on main. Reading the after-state of these two rows against main is itself a result:
-it shows the defect those fixes close. Look for the log lines the checked-out code actually emits.
+**What the last two rows do depends on the code under test and on the account.** On `armor` main a REMOVE is aimed by
+the host's classification when the host is in this run's Tenable inventory, and by which roster holds it when it is
+not. In AD, removing a non-member returns `0x80072035`, which main does not treat as "already done": that REMOVE is
+logged as a **failure**, writes a `*_failed` audit record and makes the run exit 1. So on main:
+
+- `wrong_type`: choose a server account that **is in Tenable** to see the misaimed REMOVE fail (exit 1, membership
+  unchanged); choose one that is **not in Tenable** to see it removed correctly from the workstation group.
+- `both_tiers`: a host in the inventory as a server is removed from the server group on the first run, then every later
+  REMOVE aimed at that group fails and the workstation membership is never removed (no convergence). A host not in
+  Tenable is removed from both.
+- A host whose target is Quarantine gets no REMOVE at all, so do not use a vulnerable approved host for these rows.
+
+Roster-driven removes, the verified remove, DC pinning and the "member of both groups of one tier" WARNING exist only in
+the release fixes of `armor-iii` (phase1 plan section 6), not on main. An exit 1 from these two rows on main is the
+expected finding, not a harness fault. Put each account's Tenable presence and type in your own notes before seeding.
 
 Adds will also appear for real hosts whose phase is Pre-Quarantine; those land in the fake Pre-Q groups, which is
 the point. Quarantine adds happen for every host that is both overdue and already approved in the copied `data\` state, whatever `approve_pending` says; the pre-flight refuses `approve_pending = true`, so no new bulk approval is made.
@@ -108,7 +121,7 @@ Extra arguments such as `--debug` pass to `main.py`. Exit 0 is clean,
 
 - `logs\armor_iii_CON_<date>.jsonl`: AD add/remove success and failure lines (any `0x80072035`), plus, only on code that has them, `Domain controller pinned`, `(verified)` and the both-groups WARNING; and the execution report (Skipped Offline, Failed counts; the `[Reconciliation]` block should be all balanced).
 - `logs\audit_CON_<date>.jsonl`: one `released`/`released_pre_q` record per successful REMOVE, `*_failed` records for failures.
-- `utils\seed_fake_groups.ps1 -Mode Report -Out after.csv` and diff with `before.csv`: the release account gone and the offline one still there; the other two per the table above.
+- `utils\seed_fake_groups.ps1 -Mode Report -Plan plan.json -FakeGroups fakes.toml -Source D:\armor -Out after.csv` and diff with `before.csv`: the release account gone and the offline one still there; the other two per the table above.
 - `data\quarantine_state_CON.json` in the sandbox: the released host's approvals gone; the offline host's kept.
 - `data\risk_exposure_CON.jsonl`: `ad_current_groups`, `ad_group_state`, `reconciliation_actions` for the seeded hosts.
 - `squire\CON_SQUIRE_Data.json`: written here, not live.

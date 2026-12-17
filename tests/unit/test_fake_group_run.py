@@ -54,7 +54,7 @@ def test_build_points_only_the_region_at_fakes_and_moves_squire(install):
     F.build_sandbox(src, sb, "CON", fakes)
     s = sb / "src" / "config" / "settings.toml"
     assert groups(s)["workstation"] == "FAKE_WS"
-    assert groups(s, "EUR")["workstation"] == "REAL_EWS"
+    assert groups(s, "EUR")["workstation"] == ""  # other regions cannot be switched to
     squire = tomllib.loads(s.read_text())["paths"]["squire_export_dir"]
     assert Path(squire).resolve() == (sb / "squire").resolve()
     assert (sb / "data" / "quarantine_state_CON.json").exists()
@@ -199,3 +199,29 @@ def test_extra_double_dash_is_dropped(install, monkeypatch):
     monkeypatch.setattr(F.subprocess, "call", lambda cmd, **k: seen.append(cmd) or 0)
     assert F.run(sb, "CON", fakes, src, ["--", "--debug"]) == 0
     assert seen[0][-1] == "--debug" and "--" not in seen[0]
+
+
+@pytest.mark.parametrize("extra", [["--region", "EUR"], ["--reg", "EUR"], ["--regio=EUR"], ["--debug", "--mock-data"], ["--mock-data", "--region"]])
+def test_extras_that_could_switch_region_are_refused(install, monkeypatch, extra):
+    src, fakes, sb = install
+    F.build_sandbox(src, sb, "CON", fakes)
+    called = []
+    monkeypatch.setattr(F, "probe_import", lambda s: [])
+    monkeypatch.setattr(F.subprocess, "call", lambda *a, **k: called.append(a) or 0)
+    assert F.run(sb, "CON", fakes, src, extra) == 3 and not called
+
+
+def test_extras_allow_debug_and_mock_data(install, monkeypatch):
+    src, fakes, sb = install
+    F.build_sandbox(src, sb, "CON", fakes)
+    monkeypatch.setattr(F, "probe_import", lambda s: [])
+    monkeypatch.setattr(F.subprocess, "call", lambda *a, **k: 0)
+    assert F.run(sb, "CON", fakes, src, ["--debug", "--mock-data", "m.json"]) == 0
+
+
+def test_preflight_refuses_groups_left_on_another_region(install):
+    src, fakes, sb = install
+    F.build_sandbox(src, sb, "CON", fakes)
+    s = sb / "src" / "config" / "settings.toml"
+    s.write_text(s.read_text().replace('workstation = ""', 'workstation = "FAKE_WS"', 1))
+    assert any("region EUR" in p for p in F.preflight(sb, "CON", fakes, src))

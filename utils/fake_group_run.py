@@ -147,7 +147,11 @@ def preflight(sandbox: Path, region: str, fake_file: Path, source: Optional[Path
         except (OSError, tomllib.TOMLDecodeError) as e:
             problems.append(f"source settings unreadable, cannot prove the groups differ from production: {e}")
             prod = set()
-        real = {n for n in _region_groups(_settings(Path(source)), region).values() if isinstance(n, str) and n.strip() and not _is_placeholder(n)}
+        try:
+            src_cfg = _region_groups(_settings(Path(source)), region)
+        except (OSError, tomllib.TOMLDecodeError):
+            src_cfg = {}
+        real = {n for n in src_cfg.values() if isinstance(n, str) and n.strip() and not _is_placeholder(n)}
         if not real:
             problems.append("source settings hold no real group names for this region (empty or placeholders) - point --source at the production install, or the overlap check proves nothing")
         for key, name in cfg.items():
@@ -158,6 +162,11 @@ def preflight(sandbox: Path, region: str, fake_file: Path, source: Optional[Path
     squire = str(settings.get("paths", {}).get("squire_export_dir", "") or "").strip()
     if not _squire_inside(squire, sandbox):
         problems.append("paths.squire_export_dir is not inside the sandbox (live SQUIRE would read it) - refusing")
+    for other, body in settings.get("regions", {}).items():
+        if other != region and isinstance(body, dict) and any(
+            isinstance(v, str) and v.strip() for v in (body.get("security_groups") or {}).values()
+        ):
+            problems.append(f"region {other} still has security groups configured in the sandbox - a region switch would reach live groups")
     if settings.get("authorization", {}).get(region, {}).get("approve_pending") is True:
         problems.append("authorization.%s.approve_pending is true in the sandbox - a bulk approval would run; set it false in the sandbox copy" % region)
     if not (sandbox / "src" / "main.py").exists():
@@ -176,6 +185,8 @@ def _rewrite_groups_and_squire(text: str, region: str, groups: dict, squire_dir:
         nl = "\r\n" if line.endswith("\r\n") else "\n"
         if section == f"regions.{region}.security_groups" and key in groups:
             line = f'{key} = "{groups[key]}"{nl}'
+        elif re.fullmatch(r"regions\.[A-Za-z0-9_]+\.security_groups", section) and key in GROUP_KEYS:
+            line = f'{key} = ""{nl}'
         elif section == "paths" and key == "squire_export_dir":
             line = f"squire_export_dir = '{squire_dir}'{nl}"
             seen_squire = True
@@ -224,7 +235,8 @@ def _clean_env() -> dict:
 
 _PROBE = (
     "import sys,pathlib;r=sys.argv[1];sys.path.append(r);"
-    "import src.config.provider as m;from src.config.provider import ConfigProvider as C;"
+    "import src.config.provider as m;from src.config.provider import ConfigProvider as C;import importlib.util as u;"
+    "assert all(pathlib.Path(u.find_spec(n).origin).resolve().is_relative_to(pathlib.Path(r).resolve()) for n in ('src.core.pipeline','src.services.ad_service')),'module outside sandbox';"
     "c=C();print(pathlib.Path(m.__file__).resolve());print(pathlib.Path(c.settings_path).resolve())"
 )
 
@@ -241,6 +253,18 @@ def probe_import(sandbox: Path) -> List[str]:
             if not Path(p).resolve().is_relative_to(sandbox)]
 
 
+def _extras_ok(extra: List[str]) -> bool:
+    i = 0
+    while i < len(extra):
+        if extra[i] == "--debug":
+            i += 1
+        elif extra[i] == "--mock-data" and i + 1 < len(extra) and not extra[i + 1].startswith("-"):
+            i += 2
+        else:
+            return False
+    return True
+
+
 def run(sandbox: Path, region: str, fake_file: Path, source: Optional[Path], extra: Optional[List[str]] = None) -> int:
     problems = preflight(sandbox, region, fake_file, source)
     if not problems:
@@ -251,6 +275,10 @@ def run(sandbox: Path, region: str, fake_file: Path, source: Optional[Path], ext
             print(f"  - {p}", file=sys.stderr)
         return EXIT_PREFLIGHT
     extra = [a for i, a in enumerate(extra or []) if not (i == 0 and a == "--")]
+    if not _extras_ok(extra):
+        print("PRE-FLIGHT FAILED - main.py was not started:\n  - only --debug and --mock-data FILE may be passed through "
+              "(anything else, e.g. a second --region, could redirect the run)", file=sys.stderr)
+        return EXIT_PREFLIGHT
     cmd = [sys.executable, "-I", str(Path(sandbox) / "src" / "main.py"), "--region", region] + extra
     return subprocess.call(cmd, cwd=str(sandbox), env=_clean_env())
 

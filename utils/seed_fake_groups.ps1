@@ -78,7 +78,7 @@ function Get-Roster {
     foreach ($k in $keys) {
         $g = Resolve-Group $k
         Get-ADGroupMember -Identity $g @adArgs |   # direct members only (no -Recursive); NOTE the pipeline itself reads nested membership too
-            ForEach-Object { [pscustomobject]@{ Group = $groupNames[$k]; Key = $k; Member = $_.Name; DN = $_.distinguishedName } }
+            ForEach-Object { [pscustomobject]@{ Group = $groupNames[$k]; GroupDN = $g.DistinguishedName; Key = $k; Member = $_.Name; DN = $_.distinguishedName } }
     }
 }
 
@@ -112,7 +112,7 @@ switch ($Mode) {
         foreach ($m in @(Get-Roster)) {
             if (-not $All -and $mine -notcontains $m.Member.ToLowerInvariant()) { Write-Host "left $($m.Member) in $($m.Group) (use -All to remove everything)"; continue }
             if ($PSCmdlet.ShouldProcess($m.Group, "remove $($m.Member)")) {
-                Remove-ADGroupMember -Identity $m.Group -Members $m.DN -Confirm:$false @adArgs
+                Remove-ADGroupMember -Identity $m.GroupDN -Members $m.DN -Confirm:$false @adArgs
                 Write-Host "removed $($m.Member) <- $($m.Group)"
             }
         }
