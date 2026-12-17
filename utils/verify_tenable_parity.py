@@ -83,11 +83,18 @@ def build_report(args) -> CheckReport:
                     "exist - paging is losing records somewhere",
                     expected=int(total_records), actual=len(raw))
 
+    compare_rows(report, raw, export, run_time, args)
+    return report
+
+
+def compare_rows(report: CheckReport, raw: Sequence[Dict[str, Any]],
+                 export: Sequence[Dict[str, Any]], run_time, args) -> None:
+    """Index both sides and compare them - everything after the fetch."""
+    raw = _drop_superseded_rows(raw, export, report)
     live = _index_live(raw, report)
     exported = _index_export(export)
     _compare_counts(report, live, exported)
     _compare_fields(report, live, exported, run_time, args)
-    return report
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +171,36 @@ def _repository_id(art: Artifacts, region: str) -> str:
 
 # ---------------------------------------------------------------------------
 
+def _drop_superseded_rows(raw: Sequence[Dict[str, Any]], export: Sequence[Dict[str, Any]],
+                          report: CheckReport) -> List[Dict[str, Any]]:
+    """Leave out live rows of agent identities the run superseded.
+
+    With [quarantine].supersede_stale_agents = true, Phase 1 removes a stale agent
+    UUID's findings from the inventory and records the UUID on the survivor's
+    `superseded_identities`. Tenable.sc still returns those rows, so keyed on
+    (host, plugin) they would read as findings the export lost (a plugin only the
+    stale UUID reports) or be compared in place of the survivor's row (a plugin
+    both report). Only `superseded_identities` counts: with the setting off the
+    stale identity is merely reported in `would_supersede_identities` and is still
+    exported as its own asset, so its rows must still be compared.
+    """
+    superseded = {str(ident.get("uuid")).lower()
+                  for asset in export
+                  for ident in (asset.get("superseded_identities") or [])
+                  if ident.get("uuid")}
+    if not superseded:
+        return list(raw)
+    kept = [r for r in raw if str(r.get("uuid") or "").lower() not in superseded]
+    ignored = len(raw) - len(kept)
+    if ignored:
+        report.stats["SC rows from superseded agent identities (ignored)"] = ignored
+        report.info("tenable.superseded_rows", "(fetch)",
+                    f"{ignored} SC row(s) belong to {len(superseded)} agent identit(ies) the run "
+                    "superseded (superseded_identities in the export); they are not compared",
+                    actual=sorted(superseded))
+    return kept
+
+
 def _index_live(raw: Sequence[Dict[str, Any]], report: CheckReport) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
     live: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     unusable = 0
@@ -194,13 +231,29 @@ def _index_live(raw: Sequence[Dict[str, Any]], report: CheckReport) -> Dict[Tupl
     return live
 
 
-def _index_export(export: Sequence[Dict[str, Any]]) -> Dict[Tuple[str, str], Dict[str, Any]]:
-    out: Dict[Tuple[str, str], Dict[str, Any]] = {}
+def _index_export(export: Sequence[Dict[str, Any]]) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
+    # A list per key, not last-write-wins: two exported assets can share a short
+    # name (two agent identities supersession declined or was switched off for, or a
+    # genuine cross-domain collision), and each one's finding must be compared.
+    out: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     for asset in export:
         host = C.short(asset.get("dns_name") or asset.get("name"))
         for vuln in asset.get("vulnerabilities") or []:
-            out[(host, str(vuln.get("plugin_id")))] = {"asset": asset, "vuln": vuln}
-    return out
+            out[(host, str(vuln.get("plugin_id")))].append({"asset": asset, "vuln": vuln})
+    return dict(out)
+
+
+def _matching_row(live_rows: Sequence[Dict[str, Any]], vuln: Dict[str, Any]) -> Dict[str, Any]:
+    """The live row of the same Tenable UUID as the exported finding, else the first.
+
+    `tenable_reported_uuid` first: on a virtual host the export's `uuid` is the
+    synthetic `vw:<dns_name>` key and the value Tenable sent is kept there.
+    """
+    want = str(vuln.get("tenable_reported_uuid") or vuln.get("uuid") or "").lower()
+    for r in live_rows:
+        if want and str(r.get("uuid") or "").lower() == want:
+            return r
+    return live_rows[0]
 
 
 def _compare_counts(report: CheckReport, live, exported) -> None:
@@ -259,48 +312,52 @@ def _compare_fields(report: CheckReport, live, exported, run_time, args) -> None
                   "in the export but no longer in SC - normally means it was remediated or "
                   "mitigated after the run (the next run drops it, and a host whose findings all "
                   "disappear becomes a release candidate)",
-                  actual=exp["vuln"].get("lifecycle_phase"), run_time=run_time.isoformat())
+                  actual=exp[0]["vuln"].get("lifecycle_phase"), run_time=run_time.isoformat())
             report.counted("tenable.presence")
             continue
 
-        row = live_rows[0]
-        vuln = exp["vuln"]
-        asset = exp["asset"]
-        report.counted("tenable.field_parity")
-
-        _cmp(report, subject, "first_seen", _iso(row.get("firstSeen")), _iso(vuln.get("first_seen")),
-             "the first_seen that the entire quarantine clock is derived from")
-        _cmp(report, subject, "severity", _sev(row), vuln.get("severity"),
-             "severity selects which age thresholds apply")
-        _cmp(report, subject, "plugin_name", row.get("pluginName"), vuln.get("plugin_name"))
-        _cmp(report, subject, "ip", row.get("ip"), vuln.get("ip_address"))
-        _cmp(report, subject, "netbios", row.get("netbiosName"), vuln.get("netbios_name"))
-        _cmp(report, subject, "mac", row.get("macAddress"), vuln.get("mac_address"))
-        _cmp(report, subject, "uuid", row.get("uuid"), vuln.get("uuid"),
-             "the asset UUID that groups findings into one AssetRecord")
-        _cmp(report, subject, "tenable_os", row.get("operatingSystem"),
-             asset.get("tenable_operating_system"), severity="info")
-
-        # The arithmetic itself, against SC's own firstSeen rather than the
-        # export's copy of it - this is the manual spot-check, automated.
-        first_seen = C.parse_ts(row.get("firstSeen"))
-        if first_seen:
-            report.counted("tenable.age_arithmetic")
-            expected_age = max(0, (run_time - first_seen).days)
-            recorded = int(vuln.get("age_in_days") or 0)
-            if abs(expected_age - recorded) > args.age_tolerance:
-                report.fail("tenable.age_arithmetic", subject,
-                            "age_in_days does not follow from SC's firstSeen and the run time",
-                            expected=expected_age, actual=recorded,
-                            first_seen=first_seen.isoformat(), run_time=run_time.isoformat())
-
-        if args.host:
-            _dump_host_row(report, subject, row, vuln, asset)
+        for entry in exp:
+            _compare_entry(report, subject, _matching_row(live_rows, entry["vuln"]),
+                           entry["vuln"], entry["asset"], run_time, args)
 
     if new_since_run:
         report.stats["findings new in SC since the run"] = new_since_run
     if remediated_since_run:
         report.stats["export findings no longer in SC"] = remediated_since_run
+
+
+def _compare_entry(report: CheckReport, subject: str, row: Dict[str, Any], vuln: Dict[str, Any],
+                   asset: Dict[str, Any], run_time, args) -> None:
+    report.counted("tenable.field_parity")
+
+    _cmp(report, subject, "first_seen", _iso(row.get("firstSeen")), _iso(vuln.get("first_seen")),
+         "the first_seen that the entire quarantine clock is derived from")
+    _cmp(report, subject, "severity", _sev(row), vuln.get("severity"),
+         "severity selects which age thresholds apply")
+    _cmp(report, subject, "plugin_name", row.get("pluginName"), vuln.get("plugin_name"))
+    _cmp(report, subject, "ip", row.get("ip"), vuln.get("ip_address"))
+    _cmp(report, subject, "netbios", row.get("netbiosName"), vuln.get("netbios_name"))
+    _cmp(report, subject, "mac", row.get("macAddress"), vuln.get("mac_address"))
+    _cmp(report, subject, "uuid", row.get("uuid"), vuln.get("uuid"),
+         "the asset UUID that groups findings into one AssetRecord")
+    _cmp(report, subject, "tenable_os", row.get("operatingSystem"),
+         asset.get("tenable_operating_system"), severity="info")
+
+    # The arithmetic itself, against SC's own firstSeen rather than the
+    # export's copy of it - this is the manual spot-check, automated.
+    first_seen = C.parse_ts(row.get("firstSeen"))
+    if first_seen:
+        report.counted("tenable.age_arithmetic")
+        expected_age = max(0, (run_time - first_seen).days)
+        recorded = int(vuln.get("age_in_days") or 0)
+        if abs(expected_age - recorded) > args.age_tolerance:
+            report.fail("tenable.age_arithmetic", subject,
+                        "age_in_days does not follow from SC's firstSeen and the run time",
+                        expected=expected_age, actual=recorded,
+                        first_seen=first_seen.isoformat(), run_time=run_time.isoformat())
+
+    if args.host:
+        _dump_host_row(report, subject, row, vuln, asset)
 
 
 def _cmp(report: CheckReport, subject: str, field: str, live_value, export_value,
