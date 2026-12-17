@@ -64,15 +64,16 @@ inside the install), points the region's four groups at the fake ones, and sets 
 - `approve_pending` is true for the region (a bulk approval would run);
 - another region still has groups configured in the sandbox;
 - (`run` only) the interpreter, started the way `run` starts it (isolated mode, `PYTHONPATH` dropped), would load `provider.py` or `settings.toml` from anywhere outside the sandbox. `run` also launches `main.py` that way.
+- (`run` only) a fake group is not exactly one group in AD, is a member of any other group, or cannot be checked. `run` asks AD with the sandbox's own code (one read-only search per group, on the domain controller the run will pin), and refuses whenever the answer is missing or unreadable, so off Windows or without pywin32 `run` always refuses.
 
-`python utils\fake_group_run.py check ...` repeats the settings pre-flight alone. `run` repeats it, adds the import probe,
-and only then starts `main.py` (isolated mode, `PYTHONPATH` dropped); a failure means nothing starts. Only `--debug` and
+`python utils\fake_group_run.py check ...` repeats the settings pre-flight alone. `run` repeats it, adds the import probe
+and the AD check, and only then starts `main.py` (isolated mode, `PYTHONPATH` dropped); a failure means nothing starts. Only `--debug` and
 `--mock-data FILE` may be passed through, so a second `--region` cannot redirect the run. `build` also blanks the
 groups of every other region in the sandbox.
 
 ## 3. Record, then seed the groups
 
-**Run `-Mode Report` before the first `run`, even if you seed nothing:** it is the only step that resolves each fake group in AD and refuses one that is ambiguous or nested. `run` itself never asks AD.
+**Run `-Mode Report` before the first `run`, even if you seed nothing:** it records the rosters before the run, and resolves each fake group in AD and refuses one that is ambiguous or nested. `run` repeats that group check just before it starts `main.py`, but records nothing.
 
 Empty rosters make the plan all ADDs and never exercise the release path.
 
