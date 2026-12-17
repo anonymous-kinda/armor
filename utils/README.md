@@ -46,6 +46,7 @@ Plus three tools that answer questions rather than assert:
 | `preview_run.py` | "What would the next run do?" and "did this run converge?" |
 | `ise_compare.py` | "If ISE did the enforcing, what would it have applied?" Reads the export and two ISE lists with a read-only account; no write path exists in the code (`ise_readonly.py` builds GET only). Not part of `run_all.py`. Needs `ARMOR_ISE_PASSWORD`, an `https://` URL and `--policy KEY=NAME` for the four tiers; `--counts-only` removes host names. |
 | `release_blockers.py` | "Why would each quarantined host be released - or not?" Reads a kept preview sandbox; read-only. |
+| `approval_exceptions.py` | "Which pending approvals are clear, and which carry a reason to look first?" Reads a copy of `data/`; read-only; changes no decision. |
 
 ## The runbook
 
@@ -213,6 +214,31 @@ Worth saying out loud when presenting the results:
 | `decision_oracle.py` | The second implementation of the rules |
 | `_common.py` | Findings model, artifact loaders, rendering |
 
+
+## `approval_exceptions.py` - clear versus exception approvals
+
+```bash
+python utils/approval_exceptions.py --region ENT --data /scratch/data-copy --summary-only
+python utils/approval_exceptions.py --region ENT --data /scratch/data-copy --stale-days 30 --json out.json
+```
+
+Reads `quarantine_state_<region>.json` and `risk_exposure_<region>.jsonl` from a **copy** of `data/`
+and classes every `(host, plugin)` key in the snapshot's `pending_approval` bucket whose finding is at
+Quarantine phase as `clear` or `exception`. Exception reasons: `X-NO-RECORD` (no export record),
+`X-COLLISION` (records from more than one domain), `X-DUPLICATE` (more than one live record),
+`X-STALE-IDENTITY` (only a would-be-superseded identity holds the plugin), `X-AGE` (a holding record
+not seen within `--stale-days` of the snapshot, or never), `X-OS` (Tenable says non-Windows, AD says
+Windows), `X-NO-FINDING` (the host has records but none carries the plugin), `X-UNLISTED` (the export
+carries the finding but did not mark it `in_snapshot`). Badges that never make
+an exception: `B-FINDING-AGE`, `B-REPLACED`, `B-OS-AMBIGUOUS`. `X-DUPLICATE`, `X-STALE-IDENTITY`,
+`X-NO-RECORD`, `X-NO-FINDING` and `X-UNLISTED` are report-only codes outside the design's catalog. It refuses (exit 2)
+a state file with no snapshot, an input that does not parse, an empty export beside a non-empty list,
+an export from a different run than the snapshot (by `run_timestamp`, and by the export listing none
+of the pending keys `in_snapshot`),
+and a `--json` path inside `--data`. It is a report only:
+it writes nothing but `--json`, imports nothing from `src/`, and no run, approval or flag reads it.
+`--summary-only` prints counts with no host names. Design: armor-iii
+`docs/design/exception-based-approvals.md`. Not part of `run_all.py`.
 
 ## `release_blockers.py` - why releases are blocked
 
