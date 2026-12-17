@@ -277,7 +277,7 @@ flowchart LR
     ADD --> A1["Add to the group<br/><small>never online-gated — an off-network<br/>host still gets quarantined</small>"]
     REM --> R1["Remove from the group<br/><small>releasing from <b>Quarantine</b> needs the host<br/>to answer first; Pre-Quarantine removals are not gated</small>"]
     GHOST["the ghost host<br/><small>patched, gone from Tenable entirely,<br/>so it has no target — caught for free</small>"] -.-> REM
-    R1 -->|on success| PURGE["purge this host's approvals<br/>and snapshot rows"]
+    R1 -->|"every planned REMOVE for the host<br/>succeeded, target Compliant"| PURGE["purge this host's approvals<br/>and snapshot rows"]
 ```
 
 Because removals come from a diff against reality rather than from iterating this

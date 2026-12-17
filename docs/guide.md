@@ -244,6 +244,8 @@ deliberate exception: `is_virtual`/`tenable_reported_uuid` are declared after
 | `phase_reason` | str | `""` | **The always-populated explanation of `lifecycle_phase`, for every phase**, naming the single finding that drove it with that finding's first-seen date, age, and how that compares to its threshold — e.g. `"PreQuarantine: overdue and blocked only on a missing approval - plugin 158794 \"MS17-010\" (Critical, first seen 2026-08-01, age 40d, 25d past its 15d threshold)"`. Written by `EligibilityEngine._explain_phase()`, which is called from the tail of both methods that assign `lifecycle_phase`, so it can never be stale. It **re-derives no rule** — every branch reformats state the engine already committed, so it cannot disagree with the outcome it describes, and its branch order mirrors A2's so it always names the **same cause** `pre_quarantine_reason` recorded. A protective exemption that merely *matched* without being the thing holding the asset back is appended as `[also shielded by ...]` rather than blamed. | **Never empty on an evaluated asset.** An empty `phase_reason` in a real export means the asset reached Phase 7 without ever being evaluated — which is a bug, and is otherwise invisible (`lifecycle_phase` defaults to `PreQuarantine` while `is_pre_quarantined` defaults to `False`, so such a record looks like an inconsistent Pre-Quarantine host). |
 | `phase_driver_plugin_id`, `phase_driver_plugin_name`, `phase_driver_severity`, `phase_driver_first_seen`, `phase_driver_age_days`, `phase_driver_days_until_quarantine` | str / str / str / str (ISO-8601) / int / int | `""` / `0` | The same driving finding as `phase_reason`, flattened so Elastic can facet on it without parsing the sentence. The finding itself is flagged `is_phase_driver` in `vulnerabilities[]` (§4). | All empty/zero when **no single finding decided the phase**: an out-of-scope host (its findings were never weighed), a host whose findings were all suppressed, or a host with no findings. `phase_reason` says which. |
 | `short_name_collision_with` | `List[str]` | `[]` | Other Tenable assets that normalised to this asset's short name (`name`) this run — i.e. the AD join key is ambiguous. See §11. | `[]` for the overwhelming majority. Non-empty is always worth investigating. |
+| `would_supersede_identities` | `List[SupersededIdentity]` | `[]` | With `[quarantine].supersede_stale_agents` **off** (the default): the stale Tenable agent identities of this machine that would be removed if it were on. Each entry: `uuid`, `first_seen`, `last_seen`, `finding_count`, `plugin_ids`, `matched_on` (which identifiers corroborated: FQDN, NetBIOS, MAC, IP). The stale identity is still exported as its own asset. Diagnostic only. | `[]` for nearly every host. Non-empty means a re-imaged machine whose old agent's frozen findings may be holding it in a group. |
+| `superseded_identities` | `List[SupersededIdentity]` | `[]` | Same shape, with the setting **on**: the identities Phase 1 removed. Their findings are in no total; this machine's aging restarted at Tenable's first-seen date for the current identity. Diagnostic only. | Always `[]` while the setting is off. |
 | `days_until_quarantine` | int | `9999` | **A forecast, not a summary of what's already visible.** `min()` over every vuln with an empty `suppression_reason` — including findings still too young to have entered their pre-quarantine window (`Compliant`, but counting down). Equals `[quarantine].infinite_days` — **not** a hardcoded `9999`, as of 2026-09-10 — exactly when nothing on the host is counting down. | A `Compliant` asset legitimately reports a real number: a brand-new Critical is 15 days out. See §11 for the four distinct causes of an `infinite_days` reading and how to tell them apart. Changed 2026-09-09: this filter previously keyed on `lifecycle_phase`, which reported "never" for the entire too-young population. |
 
 ### Phase 6 write-back — what the run *observed*, as opposed to what it *decided*
@@ -496,9 +498,11 @@ is a live landmine, not an inert record.
 
 Yes, and this one *is* a full release. V1/V2 suppress the finding to
 `Compliant`, so with no other driver the asset computes `Compliant`, the
-reconciler sees no target, and issues a `REMOVE`. On success,
-`ApprovalStore.remove_all_for_host` and `SnapshotManager.remove_all_for_hosts`
-purge all persisted state for it. If other overdue vulns remain, none of this
+reconciler sees no target, and issues a `REMOVE` for each group that holds it.
+Once every planned removal for the host has succeeded (or was verified already
+absent), `ApprovalStore.remove_all_for_host` and
+`SnapshotManager.remove_all_for_hosts` purge all persisted state for it. An
+offline host's Quarantine removal is skipped, and then nothing is purged. If other overdue vulns remain, none of this
 applies — only that one finding stops counting.
 
 ### What does the mass-action safety cap (`max_systems_per_plugin`) actually do to an already-quarantined host?
@@ -587,7 +591,14 @@ Read three fields on its export line, in order:
    that used to be unavailable, leaving the diagnosis to guesswork.
 3. **`reconciliation_actions`** — `REMOVE <group>: SKIPPED_OFFLINE` confirms it;
    `FAILED` means the AD write itself was rejected (that one *does* degrade the
-   run to a non-zero exit).
+   run to a non-zero exit). A remove AD answers with "not a member" is verified
+   on the run's domain controller first: verified absent reads `EXECUTED` and
+   counts as `Already Absent (verified)` in the report; still a member, a
+   different object of the same name, or a nested-only member is `FAILED`, and
+   the `*_failed` audit record says which (`failure_reason`).
+4. **`would_supersede_identities`** — non-empty means an older Tenable agent
+   identity of the same machine is still exported beside it, and the more severe
+   of the two drives the group. See §11.
 
 If `is_online` is `null` and `reconciliation_actions` is empty, no release was
 ever planned — go back to step 1, because the run still considers the host
@@ -724,7 +735,7 @@ from being quarantined.
 | # | Identity | Left | Right |
 |---|---|---|---|
 | 1 | Tenable records accounted for | `tenable_records_fetched` (Phase 1) | `vulns_parsed` + parse failures (from `RunStatus`) |
-| 2 | Findings reached inventory | `vulns_parsed` | `vulns_in_inventory` + identifier-less + `duplicates_collapsed` |
+| 2 | Findings reached inventory | `vulns_parsed` | `vulns_in_inventory` + identifier-less + `duplicates_collapsed` + `superseded_findings` (0 unless `supersede_stale_agents` is on) |
 | 3 | Findings have a phase | `vulns_in_inventory` | `sum(vuln_phase_counts)` |
 | 4 | Assets have a phase | `total_assets` | `sum(asset_phase_counts)` |
 | 5 | Assets have a type | `total_assets` | `sum(asset_type_counts)` |
@@ -756,6 +767,18 @@ the former is *defined* as the latter — both sides were the same expression, s
 it could never fail. It was algebra dressed as a check, and it made the
 headline overstate coverage by one. That population is already covered by
 identity 4.
+
+### Report lines and log fields added by the phase 1 hardening
+
+| Report text (execution report) | Phase 6 structured record field | Meaning |
+|---|---|---|
+| `Domain Controller: <dc>` (or `(serverless)`) | `domain_controller` | The one DC every AD read and write of the run went to. |
+| `Already Absent (verified): N` | `actions_already_absent` | REMOVEs AD answered "not a member" and the run verified on that DC. A subset of executed actions, not a separate outcome. |
+| `Superseded Agent Identities: N (M findings dropped)` | `superseded_assets`, `superseded_findings` | Stale agent identities removed in Phase 1. Always 0 while `supersede_stale_agents` is off. `M` is the fourth term of identity 2. |
+| `Would Supersede (setting off, nothing removed): N identities (M findings)` | `would_supersede_assets`, `would_supersede_findings` | What the setting would remove if it were on. In no identity, since nothing was removed. |
+
+The run log also carries `Records fetched per repository` (Phase 1) when a
+region has more than one repository.
 
 ### The three numbers people expect to add up, and why they don't
 
@@ -836,9 +859,15 @@ understanding: the numbers include them, the AD outcome does not.
 
 Three causes, and they are not equally benign:
 
-1. **The same physical host under two Tenable UUIDs** — a stale scan record
-   left behind by an agent reinstall or a re-image. By far the most common, and
-   harmless once the stale record ages out of Tenable.
+1. **The same physical host under two Tenable UUIDs** — a stale agent identity
+   left behind by an agent reinstall or a re-image. By far the most common. Not
+   harmless: the stale record's frozen findings never age out of eligibility and
+   can hold the host in Quarantine for as long as Tenable keeps them. When the
+   pair is provable (same AD name, a corroborating FQDN, NetBIOS, MAC or IP, the
+   old identity last seen before the new one first appeared), the survivor lists
+   the old one in `would_supersede_identities`; with
+   `[quarantine].supersede_stale_agents = true` the old identity is removed in
+   Phase 1 instead and there is no collision.
 2. **A genuine cross-domain collision** — `host01.corp.local` and
    `host01.dmz.local` are **two different machines**, and ARMOR can only ever
    act on one of them. The other is silently unmanaged.

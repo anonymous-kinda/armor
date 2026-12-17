@@ -169,6 +169,18 @@ count of virtual assets would just be reading the same flags back. It costs no
 maintenance as `[quarantine].virtual_host_pattern` is retuned: the pattern
 selects which hosts, the `vw:` prefix is fixed.
 
+The same tool re-derives agent-identity supersession from the export, in both
+directions (`state.supersession`, `state.supersession_missed`), ported from
+armor-iii and adapted to `[quarantine].supersede_stale_agents`: every identity
+on a survivor's `superseded_identities` or `would_supersede_identities` must be
+corroborated and provably stale; a superseded one must be gone from the export
+and a would-supersede one still in it; and a provable stale pair that neither
+list names is a FAIL. Snapshot records are matched to the export by `uuid`
+first, because while the setting is off a re-imaged machine's two identities
+share a `dns_name`. `count_funnel.py` shows superseded findings as their own
+row, so they are not read as an unexplained residual, and
+`verify_tenable_parity.py` ignores live rows of a superseded identity.
+
 ## Time, and why nothing here recomputes "now"
 
 Ages and the minimum-system-age check are evaluated at run time, so re-deriving
