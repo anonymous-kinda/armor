@@ -35,8 +35,8 @@ def state(*records, ts=RUN):
 
 def rec(dns, uuid, seen, tos="Microsoft Windows 11", ados="Windows 11 Enterprise", would=(), run_ts=RUN_START,
         listed=True):
-    """An export line. `seen` maps plugin_id -> days since last seen (None = Tenable gave no last-seen)."""
-    """`listed` = the same run's snapshot put this record's findings in pending_approval."""
+    """An export line. `seen` maps plugin_id -> days since last seen (None = Tenable gave no last-seen).
+    `listed` = the same run's snapshot put this record's findings in pending_approval."""
     return {"name": dns.split(".")[0].lower(), "dns_name": dns, "uuid": uuid, "run_timestamp": run_ts,
             "snapshot_buckets": ["pending_approval"] if listed else [], "in_snapshot": listed,
             "tenable_operating_system": tos, "ad_operating_system": ados,
@@ -324,6 +324,7 @@ def test_unreadable_inputs_are_exit_2(tmp_path):
     data = _data(tmp_path)
     (data / "quarantine_state_ENT.json").write_text("{not json")
     assert ae.main(["--region", "ENT", "--data", str(data)]) == 2
-    data2 = _data(tmp_path / "b" if (tmp_path / "b").mkdir() is None else tmp_path)
+    (tmp_path / "b").mkdir()
+    data2 = _data(tmp_path / "b")
     (data2 / "risk_exposure_ENT.jsonl").write_text("{not json\n")
     assert ae.main(["--region", "ENT", "--data", str(data2)]) == 2

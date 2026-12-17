@@ -62,6 +62,9 @@ start within MAX_RUN_GAP_HOURS before the snapshot, an empty export beside a non
 export that carries pending keys' findings but lists none of them (the same run's snapshot stamps `in_snapshot` on each
 listed finding, so an export from another run lists none of them, whatever its clock says), or an
 input that does not parse. A report built from two different runs would be silently wrong.
+Known residual: the snapshot carries no run id, so if two runs fall within MAX_RUN_GAP_HOURS and
+the second stops between Phase 4 and Phase 7, keys listed by both runs are judged on the first
+run's export (at most that many hours old); keys new to the second run still get X-UNLISTED.
 
 Age is measured at the snapshot's own timestamp, not at "now", so re-running the report later
 gives the same answer.
@@ -87,7 +90,6 @@ APPROVABLE_PHASE = "QUARANTINE"   # promote_to_approvals skips any other snapsho
 
 class InputMismatch(Exception):
     """The inputs cannot be reported on together; main() exits 2."""
-
 
 
 def _domain(dns_name: str) -> str:
