@@ -256,7 +256,7 @@ class Pipeline:
         audit: AuditLogger,
         circuit_breaker: CircuitBreaker,
         export_path: Path,
-        repository_id: str,
+        repository_ids: List[str],
         region: str
     ):
         self.config = config
@@ -266,7 +266,7 @@ class Pipeline:
         self.audit = audit
         self.circuit_breaker = circuit_breaker
         self.export_path = export_path
-        self.repository_id = repository_id
+        self.repository_ids = repository_ids
         self.region = region
 
         # Initialize ETP Manager
@@ -341,7 +341,7 @@ class Pipeline:
             # 1. Build View of World (Stateless)
             with phase("Phase 1: Build Inventory"):
                 logger.info("Fetching Data and Building Inventory")
-                vulns = self.tenable.get_vulnerabilities(self.repository_id)
+                vulns = self.tenable.get_vulnerabilities(self.repository_ids)
                 self.repo.build_inventory(vulns)
 
                 # Findings that never became part of the inventory at all - no
