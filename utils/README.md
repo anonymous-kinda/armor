@@ -44,6 +44,7 @@ Plus three tools that answer questions rather than assert:
 | `count_funnel.py` | "Why did 41,900 findings turn into 12 quarantined machines?" (every drop measured and attributed - parse failures, identifier-less rows and collapsed duplicates are each counted, so any residual is genuinely unexplained) |
 | `trace_host.py` | "Why is *this* machine quarantined / not quarantined?" |
 | `preview_run.py` | "What would the next run do?" and "did this run converge?" |
+| `ise_compare.py` | "If ISE did the enforcing, what would it have applied?" Reads the export and two ISE lists with a read-only account; no write path exists in the code (`ise_readonly.py` builds GET only). Not part of `run_all.py`. Needs `ARMOR_ISE_PASSWORD`, an `https://` URL and `--policy KEY=NAME` for the four tiers; `--counts-only` removes host names. |
 | `release_blockers.py` | "Why would each quarantined host be released - or not?" Reads a kept preview sandbox; read-only. |
 
 ## The runbook
@@ -208,6 +209,7 @@ Worth saying out loud when presenting the results:
 | `count_funnel.py` | Every count from SC to AD, with each drop attributed |
 | `trace_host.py` | One host, every source, with the derivation |
 | `preview_run.py` | Real pipeline, AD writes intercepted, state sandboxed |
+| `ise_compare.py`, `ise_readonly.py` | Production export vs. ISE ANC lists, reads only |
 | `decision_oracle.py` | The second implementation of the rules |
 | `_common.py` | Findings model, artifact loaders, rendering |
 
