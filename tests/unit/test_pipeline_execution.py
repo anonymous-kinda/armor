@@ -405,6 +405,53 @@ class TestPipelineExecution(unittest.TestCase):
     @patch('src.core.pipeline.EligibilityEngine')
     @patch('src.core.pipeline.EtpManager')
     @patch('src.core.pipeline.AssetInventory')
+    @patch('src.utils.network_utils.is_system_online')
+    def test_ghost_removal_passes_roster_name_to_the_remove(self, mock_online, mock_inv_cls, mock_etp_cls, mock_engine_cls, mock_snapshot_cls):
+        """The remove is verified against the roster CN, not whatever
+        DNSHostName resolved the DN from."""
+        pipeline = Pipeline(self.config, self.tenable, self.ad, self.approvals, self.audit, self.circuit, None, "1", region="CON")
+        mock_repo = mock_inv_cls.return_value
+        mock_repo.assets = {}
+        pipeline.repo = mock_repo
+        self.config.get_security_groups.return_value = {"workstation": "Q_GRP", "pre_q_workstation": "PRE_Q_GRP"}
+        self.ad.get_group_members.side_effect = lambda g: ["ghost-pc"] if g == "Q_GRP" else []
+        mock_online.return_value = True
+        self.ad.get_group_dn.return_value = "CN=Q_GRP,DC=com"
+        self.ad.remove_from_group.return_value = True
+        self.ad.get_computer_info.return_value = {"DNSHostName": "other.corp.com", "DistinguishedName": "CN=other,DC=com"}
+
+        pipeline.execute("CON")
+
+        self.assertEqual(self.ad.remove_from_group.call_args.kwargs["member_name"], "ghost-pc")
+
+    @patch('src.core.pipeline.SnapshotManager')
+    @patch('src.core.pipeline.EligibilityEngine')
+    @patch('src.core.pipeline.EtpManager')
+    @patch('src.core.pipeline.AssetInventory')
+    @patch('src.utils.network_utils.is_system_online')
+    def test_failed_remove_result_does_not_purge_approvals(self, mock_online, mock_inv_cls, mock_etp_cls, mock_engine_cls, mock_snapshot_cls):
+        from src.models.group_membership import RemoveOutcome, RemoveResult
+        pipeline = Pipeline(self.config, self.tenable, self.ad, self.approvals, self.audit, self.circuit, None, "1", region="CON")
+        mock_repo = mock_inv_cls.return_value
+        mock_repo.assets = {}
+        pipeline.repo = mock_repo
+        self.config.get_security_groups.return_value = {"workstation": "Q_GRP", "pre_q_workstation": "PRE_Q_GRP"}
+        self.ad.get_group_members.side_effect = lambda g: ["ghost-pc"] if g == "Q_GRP" else []
+        mock_online.return_value = True
+        self.ad.get_group_dn.return_value = "CN=Q_GRP,DC=com"
+        self.ad.remove_from_group.return_value = RemoveResult(
+            RemoveOutcome.FAILED, failure_reason="identity_mismatch")
+        self.ad.get_computer_info.return_value = {"DNSHostName": "ghost-pc.corp.com", "DistinguishedName": "CN=ghost,DC=com"}
+
+        pipeline.execute("CON")
+
+        self.approvals.remove_all_for_host.assert_not_called()
+        mock_snapshot_cls.return_value.remove_all_for_hosts.assert_not_called()
+
+    @patch('src.core.pipeline.SnapshotManager')
+    @patch('src.core.pipeline.EligibilityEngine')
+    @patch('src.core.pipeline.EtpManager')
+    @patch('src.core.pipeline.AssetInventory')
     def test_phase0_resets_flag_before_promotion_and_records_both(self, mock_inv_cls, mock_etp_cls, mock_engine_cls, mock_snapshot_cls):
         """The approve_pending authorization is single-use: it must be reset (and
         audit-recorded) before promotion runs, and the promotion count must also

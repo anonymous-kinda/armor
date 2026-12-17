@@ -43,7 +43,9 @@ class GroupDirectory(Protocol):
 
     def get_group_dn(self, group_name: str) -> Optional[str]: ...
     def add_to_group(self, computer_dn: str, group_dn: str) -> bool: ...
-    def remove_from_group(self, computer_dn: str, group_dn: str) -> RemoveResult: ...
+    def remove_from_group(
+        self, computer_dn: str, group_dn: str, member_name: Optional[str] = None
+    ) -> RemoveResult: ...
     def get_computer_info(self, computer_name: str): ...
 
 
@@ -97,6 +99,7 @@ class QuarantineActionExecutor:
         require_online: bool = True,
         online_override: Optional[bool] = None,
         disposition_note: Optional[str] = None,
+        member_name: Optional[str] = None,
     ) -> bool:
         """Add or remove a single computer from a single AD group.
 
@@ -169,7 +172,12 @@ class QuarantineActionExecutor:
                 return self._record_success(audit_ref, uuid, dns_name, action, action_verb, group_name, report, disposition_note)
             return self._record_add_failure(audit_ref, uuid, dns_name, action_verb, group_name, dn, group_dn, report)
 
-        result = RemoveResult.coerce(self._ad.remove_from_group(dn, group_dn))
+        # member_name is the roster CN the reconciler diffed on. It is what the
+        # remove verification asks AD about: the DN being removed can name a
+        # different object (via DNSHostName) than the member the group holds.
+        if member_name is None and isinstance(asset_or_dns, AssetRecord):
+            member_name = asset_or_dns.name
+        result = RemoveResult.coerce(self._ad.remove_from_group(dn, group_dn, member_name=member_name))
         if result.outcome is RemoveOutcome.ALREADY_ABSENT:
             return self._record_already_absent(
                 result, audit_ref, uuid, dns_name, action_verb, group_name, dn, group_dn, report, disposition_note)

@@ -386,3 +386,28 @@ class TestRemoveOutcomes(unittest.TestCase):
             reason="Add to Q_GRP Executed")
 
 
+
+
+class TestMemberName(unittest.TestCase):
+    """The roster CN reaches the directory so a removal is verified against the
+    member the group actually holds, not the object the DN happens to name."""
+
+    def setUp(self):
+        self.ad = MagicMock()
+        self.ad.get_group_dn.return_value = "CN=Q_GRP,DC=corp"
+        self.ad.remove_from_group.return_value = True
+        self.executor = QuarantineActionExecutor(self.ad, MagicMock(), "CON")
+
+    def test_member_name_defaults_to_asset_name(self):
+        asset = _asset()
+        self.executor.execute(asset, "Q_GRP", "remove", "released", require_online=False)
+        self.ad.remove_from_group.assert_called_once_with(
+            "CN=host1,DC=corp", "CN=Q_GRP,DC=corp", member_name=asset.name)
+
+    def test_explicit_member_name_wins_and_ghost_lookup_is_unchanged(self):
+        self.ad.get_computer_info.return_value = {"DistinguishedName": "CN=other,DC=corp"}
+        self.executor.execute("ghost.corp", "Q_GRP", "remove", "released",
+                              require_online=False, member_name="roster-cn")
+        self.ad.get_computer_info.assert_called_once_with("ghost.corp")
+        self.ad.remove_from_group.assert_called_once_with(
+            "CN=other,DC=corp", "CN=Q_GRP,DC=corp", member_name="roster-cn")

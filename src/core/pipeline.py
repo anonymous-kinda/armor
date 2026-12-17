@@ -690,6 +690,7 @@ class Pipeline:
                             require_online=item.require_online,
                             online_override=online_status.get(real_dns_name),
                             disposition_note=disposition_note,
+                            member_name=item.dns_name,
                         )
                         # What was attempted and what became of it, on the
                         # host's own record. "SKIPPED_OFFLINE" is inferred
