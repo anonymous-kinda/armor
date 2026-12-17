@@ -240,12 +240,72 @@ def test_malformed_answer_is_a_clean_failure(ise, tmp_path, monkeypatch, capsys)
     assert code == 1 and "FAILED" in capsys.readouterr().err
 
 
-def test_tls_self_signed_refused_and_proxy_env_ignored(monkeypatch):
+def test_tls_self_signed_is_refused():
     with FakeIse(tls=True) as f:
-        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
         c = ise_readonly.ReadOnlyIseClient(f.url, "reader", "pw", retries=0)
-        with pytest.raises(ise_readonly.IseUnreachable):
+        with pytest.raises(ise_readonly.IseUnreachable, match="CERTIFICATE_VERIFY_FAILED"):
             c.list_policies()
+
+
+def test_environment_proxy_is_ignored(ise, monkeypatch):
+    for k in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    for k in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(k, "http://127.0.0.1:9")       # nothing listens there
+    c = ise_readonly.ReadOnlyIseClient(ise.url, "reader", "pw", retries=0, allow_http=True)
+    assert c.list_policies()
+
+
+def test_redirect_is_refused_and_never_followed():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    hits = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path.startswith("/ers/"):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/elsewhere")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        c = ise_readonly.ReadOnlyIseClient(f"http://127.0.0.1:{srv.server_address[1]}", "u", "p", retries=2,
+                                           allow_http=True, sleep=lambda s: None)
+        with pytest.raises(ise_readonly.IseUnreachable, match="redirect"):
+            c.list_policies()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert "/elsewhere" not in hits and len(hits) == 1          # not followed, and not retried
+
+
+@pytest.fixture(autouse=True)
+def only_get_leaves_the_process(monkeypatch):
+    """Whatever the code does, no request that is not a bodyless GET may reach http.client (covers every way of
+    sending one, not only urllib's opener)."""
+    import http.client
+    real_put, real_end = http.client.HTTPConnection.putrequest, http.client.HTTPConnection.endheaders
+
+    def putrequest(self, method, *a, **k):
+        assert method == "GET", f"non-GET request attempted: {method}"
+        return real_put(self, method, *a, **k)
+
+    def endheaders(self, message_body=None, **k):
+        assert message_body is None, "a request body was attempted"
+        return real_end(self, message_body, **k)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "putrequest", putrequest)
+    monkeypatch.setattr(http.client.HTTPConnection, "endheaders", endheaders)
 
 
 def test_counts_only_text_has_no_names(ise, tmp_path, monkeypatch):
