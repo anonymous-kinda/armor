@@ -25,7 +25,9 @@ intercepted write "succeeds"), so BEFORE = END + groups with an executed REMOVE
 - groups with an executed ADD, read from each host's `reconciliation_actions`.
 Hosts that left Tenable entirely ("ghost hosts") have no export line; they are
 recovered from the sandbox audit log instead, which records only the tier, not
-the group.
+the group. A ghost whose REMOVE was dropped for NO GROUP CONFIGURED leaves no
+audit record and is NOT listed. preview_run clears a reused sandbox's earlier
+audit and export files, so the log holds one run.
 
 Reasons, one per host:
   would_release          REMOVE would run and the host's target is Compliant
@@ -33,6 +35,10 @@ Reasons, one per host:
   blocked_offline        Quarantine REMOVE skipped: host did not answer
   blocked_ad_error       group or computer DN could not be resolved / AD refused
   blocked_no_group_config  no group configured for the REMOVE
+  blocked_wrong_group    REMOVE is aimed at the group the host's TYPE implies, but the
+                         host is filed in the other group of that tier; real AD refuses
+                         it (0x80072035) and the host stays. A preview cannot show that
+                         failure - it intercepts the write and reports success
   stays_open_findings    in Quarantine and still has findings at Quarantine phase
   stays_pending_approval in Pre-Q, overdue, waiting for a human approval
   stays_aging            in Pre-Q, findings still ageing
@@ -69,7 +75,7 @@ _ACTION_DROPPED = re.compile(r"^(ADD|REMOVE)\s+.+:\s+NO GROUP CONFIGURED$")
 _AUDIT = re.compile(r"^(released|released_pre_q)(_skipped_offline|_failed)?$")
 
 # When one host has several planned REMOVEs, the most blocking one is its reason.
-_REMOVE_PRECEDENCE = ["blocked_ad_error", "blocked_no_group_config", "blocked_offline",
+_REMOVE_PRECEDENCE = ["blocked_ad_error", "blocked_no_group_config", "blocked_wrong_group", "blocked_offline",
                       "tier_change", "would_release"]
 
 
@@ -84,16 +90,42 @@ def _parse_actions(actions: Iterable[str]) -> List[Dict[str, str]]:
     return out
 
 
-def _before_groups(winner: Dict[str, Any], actions: List[Dict[str, str]]) -> List[str]:
-    groups = list(winner.get("ad_current_groups") or [])
+def _tier_of(group: str, names: Dict[str, str]) -> str:
+    if group in {names.get(k, k) for k in Q_KEYS}:
+        return "Q"
+    if group in {names.get(k, k) for k in PREQ_KEYS}:
+        return "PQ"
+    return ""
+
+
+def _before_groups(winner: Dict[str, Any], actions: List[Dict[str, str]],
+                   names: Dict[str, str]) -> "tuple[List[str], List[str]]":
+    """(groups the host was in when the run started, REMOVEs aimed at the wrong group).
+
+    `ad_current_groups` is the END state: Pipeline folds a REMOVE in only if the
+    group was actually in the host's membership. So an executed REMOVE of group G
+    tells us where the host WAS only when END holds no other group of G's tier;
+    if it does, G was never a membership - the reconciler picks the group from the
+    host's type, the host is filed in the other group of that tier, and the REMOVE
+    is a no-op in the preview and a 0x80072035 failure in real AD.
+    """
+    end = list(winner.get("ad_current_groups") or [])
+    groups = list(end)
+    wrong: List[str] = []
     for a in actions:
-        if a["outcome"] != "EXECUTED" or not a["group"]:
+        if not a["group"]:
+            continue
+        if a["outcome"] != "EXECUTED":
             continue
         if a["verb"] == "REMOVE" and a["group"] not in groups:
-            groups.append(a["group"])
+            tier = _tier_of(a["group"], names)
+            if tier and any(_tier_of(g, names) == tier for g in end):
+                wrong.append(a["group"])
+            else:
+                groups.append(a["group"])
         elif a["verb"] == "ADD" and a["group"] in groups:
             groups.remove(a["group"])
-    return groups
+    return groups, wrong
 
 
 def _evidence(records: List[Dict[str, Any]], stale_days: int) -> Dict[str, Any]:
@@ -124,6 +156,8 @@ def _stays_reason(winner: Dict[str, Any], groups: List[str], names: Dict[str, st
         return "stays_open_findings"
     if phase == "PreQuarantine" and in_pq and not in_q:
         why = winner.get("pre_quarantine_reason") or ""
+        if "Quarantine Guard" in why:
+            return "stays_unexplained"
         if "Unapproved Q Vuln" in why:
             return "stays_pending_approval"
         if "Max Systems Per Plugin" in why:
@@ -168,9 +202,10 @@ def build_report(export: List[Dict[str, Any]], audit: List[Dict[str, Any]], name
     for key, records in index.items():
         winner = C.pick_winner(records)
         actions = _parse_actions(winner.get("reconciliation_actions"))
-        planned_adds += sum(1 for a in actions if a["verb"] == "ADD")
-        before = _before_groups(winner, actions)
+        before, wrong = _before_groups(winner, actions, names)
         if not before:
+            if any(a["verb"] == "ADD" for a in actions):
+                planned_adds += 1
             continue
         removes = [a for a in actions if a["verb"] == "REMOVE"]
         flags = _group_flags(before, names, winner.get("asset_type", ""))
@@ -184,7 +219,9 @@ def build_report(export: List[Dict[str, Any]], audit: List[Dict[str, Any]], name
         if removes:
             kinds = []
             for r in removes:
-                if r["outcome"] == "SKIPPED_OFFLINE":
+                if r["group"] in wrong:
+                    kinds.append("blocked_wrong_group")
+                elif r["outcome"] == "SKIPPED_OFFLINE":
                     kinds.append("blocked_offline")
                 elif r["outcome"] == "FAILED":
                     kinds.append("blocked_ad_error")
@@ -248,7 +285,7 @@ def render(report: Dict[str, Any], summary_only: bool = False) -> str:
     s = report["summary"]
     out = ["", "=" * 78, "RELEASE BLOCKERS (read-only report from a preview sandbox)", "=" * 78,
            f"hosts currently in a quarantine/pre-quarantine group : {s['hosts_in_groups']}",
-           f"hosts the run would newly add (not listed below)     : {s['planned_adds']}",
+           f"hosts the run would newly add (not in a group yet)   : {s['planned_adds']}",
            f"stale threshold (days since Tenable last saw finding) : {s['stale_days']}", "",
            "Count per reason:"]
     out.append(C.table(["reason", "hosts"], sorted(s["by_reason"].items())) if s["by_reason"] else "  none")

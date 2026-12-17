@@ -156,6 +156,10 @@ def _build_sandbox(art: Artifacts, sandbox: Path) -> None:
     (sandbox / "data").mkdir(parents=True, exist_ok=True)
     (sandbox / "logs").mkdir(parents=True, exist_ok=True)
     (sandbox / "src" / "config").mkdir(parents=True, exist_ok=True)
+    # A reused --sandbox keeps the last preview's outputs; the audit log appends
+    # by day and would mix two runs, which utils/release_blockers.py reads.
+    for stale in list((sandbox / "logs").glob("audit_*.jsonl")) + list((sandbox / "data").glob("risk_exposure_*.jsonl")):
+        stale.unlink()
     settings = sandbox / "src" / "config" / "settings.toml"
     shutil.copy2(art.settings_path, settings)
     _redirect_squire_dir(settings)
@@ -198,8 +202,12 @@ def _redirect_squire_dir(settings: Path) -> None:
         raise SystemExit(f"could not read sandbox settings.toml: {exc}")
 
     replacement = f"squire_export_dir = '{SANDBOX_SQUIRE_DIR}'\n"
+    section = ""
     for i, line in enumerate(lines):
-        if line.lstrip().startswith("squire_export_dir"):
+        header = re.match(r"\s*\[([^\[\]]+)\]", line)
+        if header:
+            section = header.group(1).strip()
+        elif section == "paths" and line.lstrip().startswith("squire_export_dir"):
             lines[i] = replacement
             break
     else:
@@ -245,6 +253,7 @@ def find_escaping_paths(settings: Path) -> List[str]:
     found: List[str] = []
 
     def escapes(value: str) -> bool:
+        value = value.strip()
         if _ABSOLUTE_VALUE.match(value):
             return True
         return ".." in re.split(r"[\\/]", value)
@@ -257,6 +266,7 @@ def find_escaping_paths(settings: Path) -> List[str]:
             for v in node:
                 walk(v, trail)
         elif isinstance(node, str) and trail and trail[-1] not in _NOT_PATH_KEYS:
+            node = node.strip()
             pathlike = trail[0] == "paths" or bool(_PATH_KEY.search(trail[-1]))
             if (pathlike and escapes(node)) or _ABSOLUTE_VALUE.match(node):
                 found.append(f"{'.'.join(trail)} = {node!r}")

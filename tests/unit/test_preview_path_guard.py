@@ -81,3 +81,36 @@ def test_sandbox_equal_to_install_root_is_refused(tmp_path):
     with pytest.raises(SystemExit):
         preview_run._refuse_unsafe_sandbox(art, base / "data")
     preview_run._refuse_unsafe_sandbox(art, tmp_path / "elsewhere")
+
+
+def test_redirect_only_rewrites_the_paths_table(tmp_path):
+    import tomllib
+    p = tmp_path / "s.toml"
+    p.write_text("[squire]\nsquire_export_dir = 'x'\n[paths]\nsquire_export_dir = '  \\\\\\\\srv\\\\share'\n",
+                 encoding="utf-8")
+    preview_run._redirect_squire_dir(p)
+    data = tomllib.loads(p.read_text(encoding="utf-8"))
+    assert data["paths"]["squire_export_dir"] == preview_run.SANDBOX_SQUIRE_DIR
+    assert data["squire"]["squire_export_dir"] == "x"
+
+
+def test_leading_whitespace_does_not_hide_an_escape(tmp_path):
+    found = find_escaping_paths(_settings(tmp_path, paths="squire_export_dir = '  \\\\\\\\srv\\\\share'"))
+    assert found
+
+
+def test_reused_sandbox_drops_the_previous_runs_audit_and_export(tmp_path):
+    from _common import Artifacts
+    base = tmp_path / "install"
+    (base / "src" / "config").mkdir(parents=True)
+    (base / "data").mkdir()
+    (base / "src" / "config" / "settings.toml").write_text(_settings(tmp_path).read_text(encoding="utf-8"),
+                                                          encoding="utf-8")
+    sb = tmp_path / "sb"
+    (sb / "logs").mkdir(parents=True)
+    (sb / "data").mkdir()
+    old = [sb / "logs" / "audit_ENT_20260101.jsonl", sb / "data" / "risk_exposure_ENT.jsonl"]
+    for f in old:
+        f.write_text("{}")
+    preview_run._build_sandbox(Artifacts(base=base, region="ENT"), sb)
+    assert not any(f.exists() for f in old)

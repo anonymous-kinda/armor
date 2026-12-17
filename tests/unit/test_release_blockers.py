@@ -166,3 +166,34 @@ def test_cli_writes_only_the_json_it_is_asked_for(tmp_path):
     assert "would_release" in r.stdout
     assert sorted(p for p in sb.rglob("*")) == before
     assert json.loads(out.read_text())["summary"]["by_reason"] == {"would_release": 1}
+
+
+def test_remove_aimed_at_wrong_group_is_blocked_not_released():
+    # workstation filed only in the SERVER group; reconciler aims at the WS group;
+    # the preview's fake success leaves END == [SVR_Q]
+    rep = run([asset("a", "Compliant", ["SVR_Q"], ["REMOVE WS_Q: EXECUTED"], typ="workstation")])
+    h = one(rep, "a")
+    assert h["reason"] == "blocked_wrong_group"
+    assert h["groups_before"] == ["SVR_Q"]
+    assert "wrong_group_type" in h["flags"]
+
+
+def test_host_in_both_groups_of_one_tier_is_not_a_clean_release():
+    rep = run([asset("a", "Compliant", ["SVR_Q"], ["REMOVE WS_Q: EXECUTED"])])
+    assert one(rep, "a")["reason"] == "blocked_wrong_group"
+
+
+def test_tier_change_still_reconstructs_before():
+    rep = run([asset("a", "PreQuarantine", ["WS_PQ"], ["REMOVE WS_Q: EXECUTED", "ADD WS_PQ: EXECUTED"])])
+    assert one(rep, "a")["groups_before"] == ["WS_Q"]
+
+
+def test_planned_adds_counts_only_hosts_not_listed():
+    rep = run([asset("a", "PreQuarantine", ["WS_PQ"], ["REMOVE WS_Q: EXECUTED", "ADD WS_PQ: EXECUTED"]),
+               asset("b", "Quarantine", ["WS_Q"], ["ADD WS_Q: EXECUTED"], vulns=[vuln()])])
+    assert rep["summary"]["planned_adds"] == 1
+
+
+def test_quarantine_guard_demotion_is_unexplained():
+    rep = run([asset("a", "PreQuarantine", ["WS_PQ"], pre_quarantine_reason="Blocked by Quarantine Guard")])
+    assert one(rep, "a")["reason"] == "stays_unexplained"
